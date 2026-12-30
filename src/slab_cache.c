@@ -50,6 +50,13 @@ slab_cache_t* slab_cache_create(const char* name, size_t page_size, size_t objec
 	assert(name != NULL);
 	assert(!(destructor != NULL && constructor == NULL));
 
+	// Slab sizes must be a multiple of the real system page size, otherwise
+	// munmap of a slab unmaps neighbouring slabs. Round a smaller requested
+	// page size up to the system page size.
+	size_t system_page_size = (size_t)sysconf(_SC_PAGESIZE);
+	if (page_size < system_page_size)
+		page_size = system_page_size;
+
 	size_t name_length = strlen(name);
 	slab_cache_t* slab_cache = mmap(NULL, sizeof(slab_cache_t) + name_length + 1, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	if (slab_cache == MAP_FAILED)

@@ -4,8 +4,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
-#define PAGE_SIZE 4096
+#define PAGE_SIZE ((size_t)sysconf(_SC_PAGESIZE))
 
 static int constructor_call_count = 0;
 static int destructor_call_count = 0;
@@ -75,7 +76,7 @@ void test_CountTotalChunks_LargeObject_FewChunks(void)
 
     // Assert
     TEST_ASSERT_GREATER_THAN(0, chunks);
-    TEST_ASSERT_LESS_THAN(10, chunks);
+    TEST_ASSERT_LESS_THAN(10 * (PAGE_SIZE / 4096), chunks);
 }
 
 void test_CountTotalChunks_SmallObject_ManyChunks(void)
