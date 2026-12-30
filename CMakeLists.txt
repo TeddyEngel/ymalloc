@@ -55,14 +55,22 @@ target_link_libraries(ymalloc_core PUBLIC Threads::Threads)
 
 enable_testing()
 
+add_library(ymalloc_bench STATIC
+  benchmarks/bench_statistics.c
+  benchmarks/bench_timing.c
+)
+target_include_directories(ymalloc_bench PUBLIC benchmarks)
+
 add_executable(test_all
   tests/unit/test_all.c
   tests/unit/test_slab.c
   tests/unit/test_slab_cache.c
+  tests/unit/test_bench_statistics.c
   tests/unity/unity.c
 )
 target_include_directories(test_all PRIVATE tests src)
-target_link_libraries(test_all PRIVATE ymalloc_core)
+target_compile_definitions(test_all PRIVATE UNITY_INCLUDE_DOUBLE)
+target_link_libraries(test_all PRIVATE ymalloc_core ymalloc_bench)
 add_test(NAME unit COMMAND test_all)
 set_tests_properties(unit PROPERTIES LABELS unit)
 
