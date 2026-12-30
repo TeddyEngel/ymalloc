@@ -1,0 +1,24 @@
+#include "unity/unity.h"
+
+void run_slab_tests(void);
+void run_slab_cache_tests(void);
+void slab_setUp(void);
+void slab_cache_setUp(void);
+
+void setUp(void)
+{
+    slab_setUp();
+    slab_cache_setUp();
+}
+
+void tearDown(void) {}
+
+int main(void)
+{
+    UNITY_BEGIN();
+
+    run_slab_tests();
+    run_slab_cache_tests();
+
+    return UNITY_END();
+}
