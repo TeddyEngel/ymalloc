@@ -6,34 +6,79 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-enable_testing()
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
 
-set(SLAB_SOURCES
+option(YM_TSAN "Build with ThreadSanitizer" OFF)
+option(YM_UBSAN "Build with UndefinedBehaviorSanitizer" OFF)
+option(YM_DEBUG "Enable allocator debug checks" OFF)
+option(YM_TRACE "Enable the allocation trace recorder" OFF)
+option(YM_WERROR "Treat warnings as errors" ON)
+
+if(YM_TSAN AND YM_UBSAN)
+  message(FATAL_ERROR "YM_TSAN and YM_UBSAN cannot be enabled together")
+endif()
+
+set(YM_WARNING_OPTIONS -Wall -Wextra -pedantic)
+if(YM_WERROR)
+  list(APPEND YM_WARNING_OPTIONS -Werror)
+endif()
+
+set(YM_SANITIZER_OPTIONS)
+if(YM_TSAN)
+  list(APPEND YM_SANITIZER_OPTIONS -fsanitize=thread -fno-omit-frame-pointer -g)
+elseif(YM_UBSAN)
+  list(APPEND YM_SANITIZER_OPTIONS -fsanitize=undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g)
+endif()
+
+add_compile_options(${YM_WARNING_OPTIONS} ${YM_SANITIZER_OPTIONS})
+add_link_options(${YM_SANITIZER_OPTIONS})
+
+if(YM_DEBUG)
+  add_compile_definitions(YM_DEBUG=1)
+endif()
+if(YM_TRACE)
+  add_compile_definitions(YM_TRACE=1)
+endif()
+
+find_package(Threads REQUIRED)
+
+set(YM_SOURCES
   src/slab_cache.c
   src/slab.c
 )
 
-set(COMMON_COMPILE_OPTIONS
-    -Wall
-    -Wextra
-    -pedantic
-)
+add_library(ymalloc_core STATIC ${YM_SOURCES})
+target_include_directories(ymalloc_core PUBLIC include PRIVATE src)
+target_link_libraries(ymalloc_core PUBLIC Threads::Threads)
+
+enable_testing()
 
 add_executable(test_all
-  tests/test_all.c
-  tests/test_slab.c
-  tests/test_slab_cache.c
+  tests/unit/test_all.c
+  tests/unit/test_slab.c
+  tests/unit/test_slab_cache.c
   tests/unity/unity.c
-  ${SLAB_SOURCES}
 )
-target_include_directories(test_all PRIVATE include tests)
-target_compile_options(test_all PRIVATE ${COMMON_COMPILE_OPTIONS})
-add_test(NAME test_all COMMAND test_all)
+target_include_directories(test_all PRIVATE tests src)
+target_link_libraries(test_all PRIVATE ymalloc_core)
+add_test(NAME unit COMMAND test_all)
+set_tests_properties(unit PROPERTIES LABELS unit)
+
+function(ym_add_stress_test name)
+  add_executable(${name} tests/stress/${name}.c)
+  target_include_directories(${name} PRIVATE tests src)
+  target_link_libraries(${name} PRIVATE ymalloc_core)
+  add_test(NAME ${name} COMMAND ${name})
+  set_tests_properties(${name} PROPERTIES LABELS stress TIMEOUT 600)
+endfunction()
+
+ym_add_stress_test(stress_slab_cache)
 
 add_executable(benchmark
   benchmarks/benchmark.c
-  ${SLAB_SOURCES}
 )
 target_include_directories(benchmark PRIVATE include)
-target_compile_options(benchmark PRIVATE ${COMMON_COMPILE_OPTIONS} -O3)
-target_link_libraries(benchmark PRIVATE m)
+target_link_libraries(benchmark PRIVATE ymalloc_core m)
+target_compile_options(benchmark PRIVATE -O3)

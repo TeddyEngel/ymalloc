@@ -1,3 +1,3 @@
 #!/usr/bin/env bash
 
-./build/test_all
+ctest --test-dir build --output-on-failure
