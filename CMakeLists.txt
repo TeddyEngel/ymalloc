@@ -56,6 +56,8 @@ target_link_libraries(ymalloc_core PUBLIC Threads::Threads)
 enable_testing()
 
 add_library(ymalloc_bench STATIC
+  benchmarks/bench_allocator.c
+  benchmarks/bench_random.c
   benchmarks/bench_statistics.c
   benchmarks/bench_timing.c
 )
@@ -66,6 +68,8 @@ add_executable(test_all
   tests/unit/test_slab.c
   tests/unit/test_slab_cache.c
   tests/unit/test_bench_statistics.c
+  tests/unit/test_bench_random.c
+  tests/unit/test_bench_allocator.c
   tests/unity/unity.c
 )
 target_include_directories(test_all PRIVATE tests src)
@@ -84,9 +88,8 @@ endfunction()
 
 ym_add_stress_test(stress_slab_cache)
 
-add_executable(benchmark
-  benchmarks/benchmark.c
+add_executable(ym_bench
+  benchmarks/ym_bench.c
 )
-target_include_directories(benchmark PRIVATE include)
-target_link_libraries(benchmark PRIVATE ymalloc_core m)
-target_compile_options(benchmark PRIVATE -O3)
+target_link_libraries(ym_bench PRIVATE ymalloc_core ymalloc_bench)
+target_compile_options(ym_bench PRIVATE -O3)
