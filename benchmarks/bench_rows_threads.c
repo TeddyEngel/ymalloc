@@ -18,10 +18,12 @@
 #include "bench_threads.h"
 #include "bench_timing.h"
 
-/* Rows 4 and 5 of the benchmark matrix in PLAN.md section 7. Row 4 runs
+/* Rows 4 to 7 of the benchmark matrix in PLAN.md section 7. Row 4 runs
  * thread-local allocate/free mixes at growing thread counts; row 5 runs
- * producer/consumer pairs that hand objects across threads. Both report one
- * CSV line per (thread count, allocator) pair built from ym_bench_summarize. */
+ * producer/consumer pairs that hand objects across threads; row 6 is the
+ * larson-style simulation; rows 7a and 7b probe false sharing. Every row
+ * reports one CSV line per (thread count, allocator) pair built from
+ * ym_bench_summarize. */
 
 #define YM_BENCH_ROW_FOUR_LIVE_SLOTS 64
 #define YM_BENCH_ROW_FOUR_SIZE_MINIMUM 16
@@ -39,7 +41,7 @@ static const size_t row_four_thread_counts[YM_BENCH_ROW_FOUR_THREAD_COUNTS] =
 
 static const size_t row_five_pair_counts[YM_BENCH_ROW_FIVE_PAIR_COUNTS] = { 1, 4, 8 };
 
-static int ym_bench_rows_selected(const ym_bench_threads_row_options_t* options,
+int ym_bench_rows_selected(const ym_bench_threads_row_options_t* options,
 	const char* benchmark)
 {
 	if (options->filter == NULL)
@@ -48,7 +50,7 @@ static int ym_bench_rows_selected(const ym_bench_threads_row_options_t* options,
 }
 
 /* Fills allocators with the selected allocators and returns how many. */
-static size_t ym_bench_rows_select_allocators(const ym_bench_threads_row_options_t* options,
+size_t ym_bench_rows_select_allocators(const ym_bench_threads_row_options_t* options,
 	const ym_bench_allocator_t** allocators, size_t maximum_count)
 {
 	const int select_all = strcmp(options->allocator_name, "all") == 0;
@@ -68,9 +70,9 @@ static size_t ym_bench_rows_select_allocators(const ym_bench_threads_row_options
 	return selected_count;
 }
 
-static void ym_bench_rows_print_line(int row, const char* benchmark,
-	const char* allocator_name, int thread_count, size_t repetitions,
-	size_t operations, double* samples)
+void ym_bench_rows_print_line(int row, const char* benchmark,
+	const char* allocator_name, size_t size, int thread_count,
+	size_t repetitions, size_t operations, double* samples)
 {
 	ym_bench_summary_t summary;
 	ym_bench_summarize(samples, repetitions, &summary);
@@ -79,7 +81,7 @@ static void ym_bench_rows_print_line(int row, const char* benchmark,
 	long peak_rss_kilobytes = ym_bench_peak_rss_kilobytes();
 
 	printf("%d,%s,%s,%zu,%d,%zu,%zu,%.2f,%.2f,%.2f,%.0f,%ld\n",
-		row, benchmark, allocator_name, (size_t)0, thread_count, repetitions,
+		row, benchmark, allocator_name, size, thread_count, repetitions,
 		operations, summary.median, summary.percentile_95, summary.minimum,
 		operations_per_second, peak_rss_kilobytes);
 }
@@ -209,7 +211,7 @@ static void ym_bench_run_thread_scaling_for_count(size_t thread_count,
 				(double)elapsed / ((double)thread_count * (double)options->operations);
 		}
 
-		ym_bench_rows_print_line(4, "thread_scaling", allocator->name,
+		ym_bench_rows_print_line(4, "thread_scaling", allocator->name, (size_t)0,
 			(int)thread_count, options->repetitions, options->operations,
 			&samples[allocator_index * options->repetitions]);
 	}
@@ -346,7 +348,7 @@ static void ym_bench_run_producer_consumer_for_pairs(size_t pair_count,
 				(double)elapsed / ((double)pair_count * (double)options->operations);
 		}
 
-		ym_bench_rows_print_line(5, "producer_consumer", allocator->name,
+		ym_bench_rows_print_line(5, "producer_consumer", allocator->name, (size_t)0,
 			(int)thread_count, options->repetitions, options->operations,
 			&samples[allocator_index * options->repetitions]);
 	}
@@ -372,5 +374,386 @@ void ym_bench_run_producer_consumer_rows(const ym_bench_threads_row_options_t* o
 
 	for (size_t pair_index = 0; pair_index < YM_BENCH_ROW_FIVE_PAIR_COUNTS; pair_index++)
 		ym_bench_run_producer_consumer_for_pairs(row_five_pair_counts[pair_index],
+			options, allocators, allocator_count);
+}
+/* Row 6 "larson": each thread owns 1000 slots pre-filled with random-size
+ * objects. A repetition runs 10 rounds; in round r thread t works on the
+ * slot array of thread (t + r) % T, so every array is touched by exactly one
+ * thread per round and objects cross threads. Rounds are separated by
+ * joining and restarting the threads. */
+#define YM_BENCH_ROW_SIX_SLOTS 1000
+#define YM_BENCH_ROW_SIX_ROUNDS 10
+#define YM_BENCH_ROW_SIX_SIZE_MINIMUM 16
+#define YM_BENCH_ROW_SIX_SIZE_MAXIMUM 1024
+#define YM_BENCH_ROW_SIX_THREAD_COUNTS 3
+
+static const size_t row_six_thread_counts[YM_BENCH_ROW_SIX_THREAD_COUNTS] =
+	{ 4, 16, 30 };
+
+typedef struct ym_bench_larson_state_s
+{
+	const ym_bench_allocator_t* allocator; /* read only after start */
+	void** slots; /* target owner array; one thread per array per round */
+	size_t iterations; /* read only after start */
+	ym_bench_random_t random; /* owner thread only */
+} ym_bench_larson_state_t;
+
+static void* ym_bench_larson_thread_main(void* argument)
+{
+	ym_bench_larson_state_t* state = argument;
+
+	for (size_t iteration = 0; iteration < state->iterations; iteration++)
+	{
+		size_t slot_index = ym_bench_random_range(&state->random, 0,
+			YM_BENCH_ROW_SIX_SLOTS - 1);
+		size_t size = ym_bench_random_range(&state->random,
+			YM_BENCH_ROW_SIX_SIZE_MINIMUM, YM_BENCH_ROW_SIX_SIZE_MAXIMUM);
+
+		state->allocator->release(state->slots[slot_index]);
+		void* pointer = state->allocator->allocate(size);
+		((volatile char*)pointer)[0] = (char)iteration;
+		state->slots[slot_index] = pointer;
+	}
+
+	return NULL;
+}
+
+/* Fills every owner array untimed: each slot gets a random-size object with
+ * its first byte written. */
+static void ym_bench_larson_prefill(void** slots, size_t thread_count,
+	const ym_bench_allocator_t* allocator)
+{
+	ym_bench_random_t random;
+	ym_bench_random_seed(&random, (uint64_t)6000 + (uint64_t)thread_count);
+
+	for (size_t owner = 0; owner < thread_count; owner++)
+	{
+		for (size_t slot = 0; slot < YM_BENCH_ROW_SIX_SLOTS; slot++)
+		{
+			size_t size = ym_bench_random_range(&random,
+				YM_BENCH_ROW_SIX_SIZE_MINIMUM, YM_BENCH_ROW_SIX_SIZE_MAXIMUM);
+			void* pointer = allocator->allocate(size);
+			((volatile char*)pointer)[0] = (char)slot;
+			slots[owner * YM_BENCH_ROW_SIX_SLOTS + slot] = pointer;
+		}
+	}
+}
+
+/* Runs round_count rounds and returns their summed elapsed nanoseconds. */
+static uint64_t ym_bench_larson_run_rounds(ym_bench_larson_state_t* states,
+	void** slots, size_t thread_count, size_t round_count,
+	const ym_bench_allocator_t* allocator, size_t iterations_per_round,
+	uint64_t seed_base)
+{
+	uint64_t total_elapsed = 0;
+
+	for (size_t round = 0; round < round_count; round++)
+	{
+		for (size_t thread_index = 0; thread_index < thread_count; thread_index++)
+		{
+			ym_bench_larson_state_t* state = &states[thread_index];
+			state->allocator = allocator;
+			state->slots = slots + ((thread_index + round) % thread_count)
+				* YM_BENCH_ROW_SIX_SLOTS;
+			state->iterations = iterations_per_round;
+			ym_bench_random_seed(&state->random,
+				seed_base + (uint64_t)round * 100 + (uint64_t)thread_index);
+		}
+
+		total_elapsed += ym_bench_run_threads((unsigned)thread_count,
+			ym_bench_larson_thread_main, states, sizeof(*states));
+	}
+
+	return total_elapsed;
+}
+
+/* Frees every live object untimed; runs after the last join. */
+static void ym_bench_larson_free_all(void** slots, size_t thread_count,
+	const ym_bench_allocator_t* allocator)
+{
+	for (size_t owner = 0; owner < thread_count; owner++)
+	{
+		for (size_t slot = 0; slot < YM_BENCH_ROW_SIX_SLOTS; slot++)
+			allocator->release(slots[owner * YM_BENCH_ROW_SIX_SLOTS + slot]);
+	}
+}
+
+static void ym_bench_run_larson_for_count(size_t thread_count,
+	const ym_bench_threads_row_options_t* options,
+	const ym_bench_allocator_t** allocators, size_t allocator_count)
+{
+	void** slots = malloc(thread_count * YM_BENCH_ROW_SIX_SLOTS * sizeof(void*));
+	ym_bench_larson_state_t* states = calloc(thread_count, sizeof(*states));
+	double* samples = calloc(allocator_count * options->repetitions, sizeof(double));
+	if (slots == NULL || states == NULL || samples == NULL)
+	{
+		free(slots);
+		free(states);
+		free(samples);
+		return;
+	}
+
+	size_t iterations_per_round = options->operations / YM_BENCH_ROW_SIX_ROUNDS;
+	if (iterations_per_round == 0)
+		iterations_per_round = 1;
+
+	for (size_t allocator_index = 0; allocator_index < allocator_count; allocator_index++)
+	{
+		const ym_bench_allocator_t* allocator = allocators[allocator_index];
+
+		ym_bench_larson_prefill(slots, thread_count, allocator);
+
+		(void)ym_bench_larson_run_rounds(states, slots, thread_count,
+			YM_BENCH_ROW_SIX_ROUNDS, allocator, iterations_per_round,
+			(uint64_t)7000 + (uint64_t)thread_count);
+
+		for (size_t repetition_index = 0; repetition_index < options->repetitions;
+			repetition_index++)
+		{
+			uint64_t elapsed = ym_bench_larson_run_rounds(states, slots, thread_count,
+				YM_BENCH_ROW_SIX_ROUNDS, allocator, iterations_per_round,
+				(uint64_t)7000 + (uint64_t)thread_count * 10
+					+ (uint64_t)repetition_index);
+
+			samples[allocator_index * options->repetitions + repetition_index] =
+				(double)elapsed / ((double)thread_count * (double)options->operations);
+		}
+
+		ym_bench_larson_free_all(slots, thread_count, allocator);
+
+		ym_bench_rows_print_line(6, "larson", allocator->name, (size_t)0,
+			(int)thread_count, options->repetitions, options->operations,
+			&samples[allocator_index * options->repetitions]);
+	}
+
+	free(samples);
+	free(states);
+	free(slots);
+}
+
+void ym_bench_run_larson_rows(const ym_bench_threads_row_options_t* options)
+{
+	if (!ym_bench_rows_selected(options, "larson"))
+		return;
+
+	const ym_bench_allocator_t* allocators[8];
+	size_t allocator_count = ym_bench_rows_select_allocators(options,
+		allocators, YM_BENCH_ARRAY_COUNT(allocators));
+	if (allocator_count == 0)
+		return;
+
+	for (size_t count_index = 0; count_index < YM_BENCH_ROW_SIX_THREAD_COUNTS;
+		count_index++)
+		ym_bench_run_larson_for_count(row_six_thread_counts[count_index],
+			options, allocators, allocator_count);
+}
+
+/* Row 7a "cache_thrash": each thread allocates one 8-byte object and writes
+ * it 1,000,000 times, repeated operations / 1000 times. Objects of different
+ * threads land back to back, so false sharing shows up when they share a
+ * cache line. ns/op is per object lifetime (allocate, 1,000,000 writes,
+ * free) per thread. */
+#define YM_BENCH_ROW_SEVEN_A_WRITE_COUNT 1000000
+#define YM_BENCH_ROW_SEVEN_REPETITION_DIVISOR 1000
+#define YM_BENCH_ROW_SEVEN_THREAD_COUNTS 3
+
+static const size_t row_seven_thread_counts[YM_BENCH_ROW_SEVEN_THREAD_COUNTS] =
+	{ 2, 8, 16 };
+
+typedef struct ym_bench_thrash_state_s
+{
+	const ym_bench_allocator_t* allocator; /* read only after start */
+	size_t outer_repeats; /* read only after start */
+} ym_bench_thrash_state_t;
+
+static void* ym_bench_thrash_thread_main(void* argument)
+{
+	ym_bench_thrash_state_t* state = argument;
+
+	for (size_t repeat = 0; repeat < state->outer_repeats; repeat++)
+	{
+		void* object = state->allocator->allocate(8);
+		volatile uint64_t* value = object;
+
+		for (size_t write = 0; write < YM_BENCH_ROW_SEVEN_A_WRITE_COUNT; write++)
+			*value = write;
+
+		state->allocator->release(object);
+	}
+
+	return NULL;
+}
+
+static void ym_bench_run_cache_thrash_for_count(size_t thread_count,
+	const ym_bench_threads_row_options_t* options,
+	const ym_bench_allocator_t** allocators, size_t allocator_count)
+{
+	ym_bench_thrash_state_t* states = calloc(thread_count, sizeof(*states));
+	double* samples = calloc(allocator_count * options->repetitions, sizeof(double));
+	if (states == NULL || samples == NULL)
+	{
+		free(states);
+		free(samples);
+		return;
+	}
+
+	size_t outer_repeats = options->operations / YM_BENCH_ROW_SEVEN_REPETITION_DIVISOR;
+	if (outer_repeats == 0)
+		outer_repeats = 1;
+
+	for (size_t allocator_index = 0; allocator_index < allocator_count; allocator_index++)
+	{
+		const ym_bench_allocator_t* allocator = allocators[allocator_index];
+
+		for (size_t thread_index = 0; thread_index < thread_count; thread_index++)
+		{
+			states[thread_index].allocator = allocator;
+			states[thread_index].outer_repeats = outer_repeats;
+		}
+
+		(void)ym_bench_run_threads((unsigned)thread_count,
+			ym_bench_thrash_thread_main, states, sizeof(*states));
+
+		for (size_t repetition_index = 0; repetition_index < options->repetitions;
+			repetition_index++)
+		{
+			uint64_t elapsed = ym_bench_run_threads((unsigned)thread_count,
+				ym_bench_thrash_thread_main, states, sizeof(*states));
+
+			samples[allocator_index * options->repetitions + repetition_index] =
+				(double)elapsed
+					/ ((double)thread_count * (double)outer_repeats);
+		}
+
+		ym_bench_rows_print_line(7, "cache_thrash", allocator->name, (size_t)0,
+			(int)thread_count, options->repetitions, options->operations,
+			&samples[allocator_index * options->repetitions]);
+	}
+
+	free(samples);
+	free(states);
+}
+
+void ym_bench_run_cache_thrash_rows(const ym_bench_threads_row_options_t* options)
+{
+	if (!ym_bench_rows_selected(options, "cache_thrash"))
+		return;
+
+	const ym_bench_allocator_t* allocators[8];
+	size_t allocator_count = ym_bench_rows_select_allocators(options,
+		allocators, YM_BENCH_ARRAY_COUNT(allocators));
+	if (allocator_count == 0)
+		return;
+
+	for (size_t count_index = 0; count_index < YM_BENCH_ROW_SEVEN_THREAD_COUNTS;
+		count_index++)
+		ym_bench_run_cache_thrash_for_count(row_seven_thread_counts[count_index],
+			options, allocators, allocator_count);
+}
+
+/* Row 7b "cache_scratch": main allocates T 8-byte objects back to back
+ * (untimed) and hands object i to thread i; each thread frees it, then
+ * repeats operations / 1000 times {allocate 8 bytes, write it 1000 times,
+ * free}. ns/op is per such cycle per thread. */
+#define YM_BENCH_ROW_SEVEN_B_WRITE_COUNT 1000
+
+typedef struct ym_bench_scratch_state_s
+{
+	const ym_bench_allocator_t* allocator; /* read only after start */
+	void* initial_object; /* owner thread only; NULL after the first run */
+	size_t outer_repeats; /* read only after start */
+} ym_bench_scratch_state_t;
+
+static void* ym_bench_scratch_thread_main(void* argument)
+{
+	ym_bench_scratch_state_t* state = argument;
+
+	if (state->initial_object != NULL)
+	{
+		state->allocator->release(state->initial_object);
+		state->initial_object = NULL;
+	}
+
+	for (size_t repeat = 0; repeat < state->outer_repeats; repeat++)
+	{
+		void* object = state->allocator->allocate(8);
+		volatile uint64_t* value = object;
+
+		for (size_t write = 0; write < YM_BENCH_ROW_SEVEN_B_WRITE_COUNT; write++)
+			*value = write;
+
+		state->allocator->release(object);
+	}
+
+	return NULL;
+}
+
+static void ym_bench_run_cache_scratch_for_count(size_t thread_count,
+	const ym_bench_threads_row_options_t* options,
+	const ym_bench_allocator_t** allocators, size_t allocator_count)
+{
+	ym_bench_scratch_state_t* states = calloc(thread_count, sizeof(*states));
+	double* samples = calloc(allocator_count * options->repetitions, sizeof(double));
+	if (states == NULL || samples == NULL)
+	{
+		free(states);
+		free(samples);
+		return;
+	}
+
+	size_t outer_repeats = options->operations / YM_BENCH_ROW_SEVEN_REPETITION_DIVISOR;
+	if (outer_repeats == 0)
+		outer_repeats = 1;
+
+	for (size_t allocator_index = 0; allocator_index < allocator_count; allocator_index++)
+	{
+		const ym_bench_allocator_t* allocator = allocators[allocator_index];
+
+		for (size_t thread_index = 0; thread_index < thread_count; thread_index++)
+		{
+			states[thread_index].allocator = allocator;
+			states[thread_index].outer_repeats = outer_repeats;
+			/* Back-to-back allocations so neighbouring objects can share a
+			 * cache line; untimed. */
+			states[thread_index].initial_object = allocator->allocate(8);
+		}
+
+		(void)ym_bench_run_threads((unsigned)thread_count,
+			ym_bench_scratch_thread_main, states, sizeof(*states));
+
+		for (size_t repetition_index = 0; repetition_index < options->repetitions;
+			repetition_index++)
+		{
+			uint64_t elapsed = ym_bench_run_threads((unsigned)thread_count,
+				ym_bench_scratch_thread_main, states, sizeof(*states));
+
+			samples[allocator_index * options->repetitions + repetition_index] =
+				(double)elapsed
+					/ ((double)thread_count * (double)outer_repeats);
+		}
+
+		ym_bench_rows_print_line(7, "cache_scratch", allocator->name, (size_t)0,
+			(int)thread_count, options->repetitions, options->operations,
+			&samples[allocator_index * options->repetitions]);
+	}
+
+	free(samples);
+	free(states);
+}
+
+void ym_bench_run_cache_scratch_rows(const ym_bench_threads_row_options_t* options)
+{
+	if (!ym_bench_rows_selected(options, "cache_scratch"))
+		return;
+
+	const ym_bench_allocator_t* allocators[8];
+	size_t allocator_count = ym_bench_rows_select_allocators(options,
+		allocators, YM_BENCH_ARRAY_COUNT(allocators));
+	if (allocator_count == 0)
+		return;
+
+	for (size_t count_index = 0; count_index < YM_BENCH_ROW_SEVEN_THREAD_COUNTS;
+		count_index++)
+		ym_bench_run_cache_scratch_for_count(row_seven_thread_counts[count_index],
 			options, allocators, allocator_count);
 }

@@ -69,6 +69,7 @@ add_library(ymalloc_bench STATIC
   benchmarks/bench_allocator.c
   benchmarks/bench_limits.c
   benchmarks/bench_random.c
+  benchmarks/bench_rows_single.c
   benchmarks/bench_rows_threads.c
   benchmarks/bench_statistics.c
   benchmarks/bench_threads.c
