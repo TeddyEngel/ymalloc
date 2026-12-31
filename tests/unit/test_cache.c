@@ -38,7 +38,7 @@ static void testDestructorCount(void* object, size_t size)
 static size_t count_in_use_cache_descriptors(void)
 {
 	size_t count = 0;
-	for (unsigned index = YM_SMALL_CLASS_COUNT; index < YM_CLASS_LIMIT; index++)
+	for (unsigned index = YM_CACHE_CLASS_FIRST; index < YM_CLASS_LIMIT; index++)
 	{
 		if (ym_class_descriptors[index].in_use != 0)
 			count++;
@@ -51,6 +51,19 @@ static int compare_uintptr_ascending(const void* left, const void* right)
 	uintptr_t left_value = *(const uintptr_t*)left;
 	uintptr_t right_value = *(const uintptr_t*)right;
 	return (left_value > right_value) - (left_value < right_value);
+}
+
+void test_CacheCreate_FirstCache_UsesClassIndexAfterAllSizeClasses(void)
+{
+	// Arrange: object_size 24, align 8, no constructor or destructor
+	// Act
+	ym_cache_t* cache = ym_cache_create("first-index", 24, 8, NULL, NULL);
+
+	// Assert: the first cache class sits after every size class
+	TEST_ASSERT_NOT_NULL(cache);
+	TEST_ASSERT_EQUAL_UINT(YM_SIZE_CLASS_COUNT, YM_CACHE_CLASS_FIRST);
+	TEST_ASSERT_TRUE(((const struct ym_cache_s*)cache)->class_index >= YM_CACHE_CLASS_FIRST);
+	ym_cache_destroy(cache);
 }
 
 void test_CacheCreate_ValidParameters_ReturnsCache(void)
@@ -406,6 +419,7 @@ void test_CacheReap_FullSlabWithRemoteFree_ReturnsSlabToActiveList(void)
 
 void run_cache_tests(void)
 {
+	RUN_TEST(test_CacheCreate_FirstCache_UsesClassIndexAfterAllSizeClasses);
 	RUN_TEST(test_CacheCreate_ValidParameters_ReturnsCache);
 	RUN_TEST(test_CacheName_StoredAndTruncatedAt31Characters);
 	RUN_TEST(test_CacheCreate_NullName_ReturnsNull);

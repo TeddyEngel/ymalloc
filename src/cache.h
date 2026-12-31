@@ -8,7 +8,7 @@
 
 struct ym_cache_s
 {
-	unsigned class_index; /* descriptor index, in [YM_SMALL_CLASS_COUNT, YM_CLASS_LIMIT) */
+	unsigned class_index; /* descriptor index, in [YM_CACHE_CLASS_FIRST, YM_CLASS_LIMIT) */
 	char name[32];        /* truncated copy of the name given to ym_cache_create */
 	size_t object_size;   /* the object size requested at creation, without link padding */
 };

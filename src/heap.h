@@ -18,14 +18,18 @@
 /* Maximum number of live ym_cache_t objects, and the number of open remote
  * free batches per heap (section 6.2). */
 #define YM_CACHE_LIMIT 256
-#define YM_CLASS_LIMIT (YM_SMALL_CLASS_COUNT + YM_CACHE_LIMIT)
+/* First descriptor index used by ym_cache classes; the medium size classes
+ * occupy the range before it. */
+#define YM_CACHE_CLASS_FIRST YM_SIZE_CLASS_COUNT
+#define YM_CLASS_LIMIT (YM_CACHE_CLASS_FIRST + YM_CACHE_LIMIT)
 #define YM_REMOTE_BATCH_COUNT 16
 #define YM_REMOTE_BATCH_LIMIT 32
 
 /* Per-class geometry (docs/DESIGN.md section 4.3). Entries 0 to
  * YM_SMALL_CLASS_COUNT - 1 are filled from the size-class table by
- * ym_heap_library_initialize; cache entries are filled by ym_cache_create
- * in a later task. */
+ * ym_heap_library_initialize; YM_SMALL_CLASS_COUNT to YM_SIZE_CLASS_COUNT - 1
+ * are the medium size classes, filled in a later task; YM_CACHE_CLASS_FIRST
+ * and up are the cache entries, filled by ym_cache_create. */
 typedef struct ym_class_descriptor_s
 {
 	uint32_t object_size;            /* footprint in the slab, including link padding */

@@ -355,9 +355,9 @@ void test_RetireSlab_WithDestructorDescriptor_CallsDestructorPerCarvedBlock(void
 {
 	// Arrange: a cache descriptor at the first cache class index, 64-byte objects
 	ym_heap_library_initialize();
-	clear_descriptor(YM_SMALL_CLASS_COUNT);
+	clear_descriptor(YM_CACHE_CLASS_FIRST);
 
-	ym_class_descriptor_t* descriptor = &ym_class_descriptors[YM_SMALL_CLASS_COUNT];
+	ym_class_descriptor_t* descriptor = &ym_class_descriptors[YM_CACHE_CLASS_FIRST];
 	descriptor->object_size = 64;
 	descriptor->link_offset = 0;
 	descriptor->constructed_size = 64;
@@ -371,7 +371,7 @@ void test_RetireSlab_WithDestructorDescriptor_CallsDestructorPerCarvedBlock(void
 	ym_heap_t* heap = ym_heap_create();
 	TEST_ASSERT_NOT_NULL(heap);
 
-	ym_slab_t* slab = ym_heap_new_slab(heap, YM_SMALL_CLASS_COUNT);
+	ym_slab_t* slab = ym_heap_new_slab(heap, YM_CACHE_CLASS_FIRST);
 	TEST_ASSERT_NOT_NULL(slab);
 	uint32_t carved = ym_slab_carve(slab, NULL, 64);
 	TEST_ASSERT_TRUE(carved > 0);
@@ -385,7 +385,7 @@ void test_RetireSlab_WithDestructorDescriptor_CallsDestructorPerCarvedBlock(void
 	TEST_ASSERT_EQUAL_size_t(64, destructor_last_size);
 
 	/* Leave the shared descriptor table clean for the other tests. */
-	clear_descriptor(YM_SMALL_CLASS_COUNT);
+	clear_descriptor(YM_CACHE_CLASS_FIRST);
 
 	ym_heap_destroy_for_tests(heap);
 }
