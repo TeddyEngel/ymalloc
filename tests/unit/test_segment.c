@@ -1,0 +1,205 @@
+#include "unity/unity.h"
+
+#include "segment.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+void test_SegmentCreate_Always_IsSegmentAligned(void)
+{
+	// Arrange
+	ym_segment_t* segment = ym_segment_create(NULL);
+	TEST_ASSERT_NOT_NULL(segment);
+
+	// Act
+	uintptr_t address = (uintptr_t)segment;
+
+	// Assert
+	TEST_ASSERT_EQUAL_UINT64(0, address & (uintptr_t)(YM_SEGMENT_SIZE - 1));
+
+	ym_segment_destroy(segment);
+}
+
+void test_SegmentCreate_Header_HasSixtyThreeFreeSlabs(void)
+{
+	// Arrange
+	ym_segment_t* segment = ym_segment_create(NULL);
+	TEST_ASSERT_NOT_NULL(segment);
+
+	// Act
+	uint32_t free_slab_count = segment->free_slab_count;
+	uint64_t free_slab_mask = segment->free_slab_mask;
+
+	// Assert
+	TEST_ASSERT_EQUAL_UINT(63, free_slab_count);
+	TEST_ASSERT_EQUAL_UINT64(~(uint64_t)1, free_slab_mask);
+	TEST_ASSERT_NULL(segment->next);
+	TEST_ASSERT_NULL(segment->slabs[YM_SLABS_PER_SEGMENT - 1].free);
+
+	ym_segment_destroy(segment);
+}
+
+void test_SegmentCreate_StoresHeapPointer(void)
+{
+	// Arrange
+	char dummy_heap_storage;
+	struct ym_heap_s* dummy_heap = (struct ym_heap_s*)&dummy_heap_storage;
+
+	// Act
+	ym_segment_t* segment = ym_segment_create(dummy_heap);
+	TEST_ASSERT_NOT_NULL(segment);
+
+	// Assert
+	TEST_ASSERT_EQUAL_PTR(dummy_heap, segment->heap);
+
+	ym_segment_destroy(segment);
+}
+
+void test_SegmentOf_PointerInsideAnySlab_ReturnsSegment(void)
+{
+	// Arrange
+	ym_segment_t* segment = ym_segment_create(NULL);
+	TEST_ASSERT_NOT_NULL(segment);
+	char* segment_start = (char*)segment;
+	const void* pointers_in_segment[] = {
+		segment_start + ((size_t)1 << YM_SLAB_SHIFT),                        /* start of slab 1 */
+		segment_start + ((size_t)32 << YM_SLAB_SHIFT) + (YM_SLAB_SIZE / 2),  /* middle of slab 32 */
+		segment_start + ((size_t)63 << YM_SLAB_SHIFT),                       /* start of slab 63 */
+		segment_start + YM_SEGMENT_SIZE - 1,                                 /* last byte of the segment */
+	};
+	const size_t pointer_count = sizeof(pointers_in_segment) / sizeof(pointers_in_segment[0]);
+
+	// Act and Assert
+	for (size_t index = 0; index < pointer_count; index++)
+		TEST_ASSERT_EQUAL_PTR(segment, ym_segment_of(pointers_in_segment[index]));
+
+	ym_segment_destroy(segment);
+}
+
+void test_SlabOf_PointerInsideSlab_ReturnsMatchingMetadata(void)
+{
+	// Arrange
+	ym_segment_t* segment = ym_segment_create(NULL);
+	TEST_ASSERT_NOT_NULL(segment);
+	const size_t slab_indices[] = { 1, 2, 63 };
+	const size_t slab_index_count = sizeof(slab_indices) / sizeof(slab_indices[0]);
+
+	// Act and Assert
+	for (size_t index = 0; index < slab_index_count; index++)
+	{
+		size_t slab_index = slab_indices[index];
+		char* slab_start = ym_segment_slab_start(segment, slab_index);
+
+		TEST_ASSERT_EQUAL_PTR(&segment->slabs[slab_index], ym_slab_of(segment, slab_start));
+		TEST_ASSERT_EQUAL_PTR(&segment->slabs[slab_index], ym_slab_of(segment, slab_start + YM_SLAB_SIZE - 1));
+	}
+
+	ym_segment_destroy(segment);
+}
+
+void test_SegmentTakeSlab_Repeatedly_ReturnsIncreasingIndicesFromOne(void)
+{
+	// Arrange
+	ym_segment_t* segment = ym_segment_create(NULL);
+	TEST_ASSERT_NOT_NULL(segment);
+
+	// Act and Assert
+	for (size_t expected_index = 1; expected_index < YM_SLABS_PER_SEGMENT; expected_index++)
+	{
+		ym_slab_t* slab = ym_segment_take_slab(segment);
+		TEST_ASSERT_NOT_NULL(slab);
+		TEST_ASSERT_EQUAL_PTR(&segment->slabs[expected_index], slab);
+		TEST_ASSERT_EQUAL_UINT((unsigned)(YM_SLABS_PER_SEGMENT - 1 - expected_index), segment->free_slab_count);
+	}
+
+	ym_segment_destroy(segment);
+}
+
+void test_SegmentTakeSlab_AllTaken_ReturnsNull(void)
+{
+	// Arrange
+	ym_segment_t* segment = ym_segment_create(NULL);
+	TEST_ASSERT_NOT_NULL(segment);
+
+	// Act
+	for (size_t index = 0; index < YM_SLABS_PER_SEGMENT - 1; index++)
+		TEST_ASSERT_NOT_NULL(ym_segment_take_slab(segment));
+	ym_slab_t* extra_slab = ym_segment_take_slab(segment);
+
+	// Assert
+	TEST_ASSERT_NULL(extra_slab);
+	TEST_ASSERT_EQUAL_UINT(0, segment->free_slab_count);
+
+	ym_segment_destroy(segment);
+}
+
+void test_SegmentReturnSlab_ThenTake_ReturnsSameSlab(void)
+{
+	// Arrange
+	ym_segment_t* segment = ym_segment_create(NULL);
+	TEST_ASSERT_NOT_NULL(segment);
+	ym_slab_t* first_slab = ym_segment_take_slab(segment);
+	TEST_ASSERT_NOT_NULL(first_slab);
+	first_slab->used = 42; /* dirty the metadata so the take proves it zeroes it */
+
+	// Act
+	ym_segment_return_slab(first_slab);
+	ym_slab_t* returned_slab = ym_segment_take_slab(segment);
+
+	// Assert
+	TEST_ASSERT_EQUAL_PTR(first_slab, returned_slab);
+	TEST_ASSERT_EQUAL_UINT(0, returned_slab->used);
+	TEST_ASSERT_EQUAL_UINT(YM_SLABS_PER_SEGMENT - 2, segment->free_slab_count);
+
+	ym_segment_destroy(segment);
+}
+
+void test_SegmentOfSlab_Metadata_ReturnsOwningSegment(void)
+{
+	// Arrange
+	ym_segment_t* segment = ym_segment_create(NULL);
+	TEST_ASSERT_NOT_NULL(segment);
+
+	// Act and Assert
+	TEST_ASSERT_EQUAL_PTR(segment, ym_segment_of_slab(&segment->slabs[0]));
+	TEST_ASSERT_EQUAL_PTR(segment, ym_segment_of_slab(&segment->slabs[YM_SLABS_PER_SEGMENT - 1]));
+	TEST_ASSERT_EQUAL_UINT(0, ym_slab_index_of_metadata(&segment->slabs[0]));
+	TEST_ASSERT_EQUAL_UINT((unsigned)(YM_SLABS_PER_SEGMENT - 1), ym_slab_index_of_metadata(&segment->slabs[YM_SLABS_PER_SEGMENT - 1]));
+
+	ym_segment_destroy(segment);
+}
+
+void test_SegmentSlabStart_Index_IsSlabAlignedAndWritable(void)
+{
+	// Arrange
+	ym_segment_t* segment = ym_segment_create(NULL);
+	TEST_ASSERT_NOT_NULL(segment);
+
+	// Act
+	char* slab_start = ym_segment_slab_start(segment, 1);
+
+	// Assert
+	TEST_ASSERT_EQUAL_PTR(slab_start, (char*)segment + ((size_t)1 << YM_SLAB_SHIFT));
+	TEST_ASSERT_EQUAL_UINT64(0, (uintptr_t)slab_start & (uintptr_t)(YM_SLAB_SIZE - 1));
+
+	slab_start[0] = 'a';
+	slab_start[YM_SLAB_SIZE - 1] = 'z';
+	TEST_ASSERT_EQUAL_CHAR('a', slab_start[0]);
+	TEST_ASSERT_EQUAL_CHAR('z', slab_start[YM_SLAB_SIZE - 1]);
+
+	ym_segment_destroy(segment);
+}
+
+void run_segment_tests(void)
+{
+	RUN_TEST(test_SegmentCreate_Always_IsSegmentAligned);
+	RUN_TEST(test_SegmentCreate_Header_HasSixtyThreeFreeSlabs);
+	RUN_TEST(test_SegmentCreate_StoresHeapPointer);
+	RUN_TEST(test_SegmentOf_PointerInsideAnySlab_ReturnsSegment);
+	RUN_TEST(test_SlabOf_PointerInsideSlab_ReturnsMatchingMetadata);
+	RUN_TEST(test_SegmentTakeSlab_Repeatedly_ReturnsIncreasingIndicesFromOne);
+	RUN_TEST(test_SegmentTakeSlab_AllTaken_ReturnsNull);
+	RUN_TEST(test_SegmentReturnSlab_ThenTake_ReturnsSameSlab);
+	RUN_TEST(test_SegmentOfSlab_Metadata_ReturnsOwningSegment);
+	RUN_TEST(test_SegmentSlabStart_Index_IsSlabAlignedAndWritable);
+}
