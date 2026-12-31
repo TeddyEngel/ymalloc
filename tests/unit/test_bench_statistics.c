@@ -158,6 +158,15 @@ void test_PeakRssKilobytes_Always_ReturnsPositive(void)
 	TEST_ASSERT_GREATER_THAN_INT(0, (int)peak_resident_set);
 }
 
+void test_CurrentRssKilobytes_Always_ReturnsPositive(void)
+{
+	/* Act */
+	long current_resident_set = ym_bench_current_rss_kilobytes();
+
+	/* Assert */
+	TEST_ASSERT_GREATER_THAN_INT(0, (int)current_resident_set);
+}
+
 void run_bench_statistics_tests(void)
 {
 	RUN_TEST(test_Summarize_NullSamples_ReturnsError);
@@ -171,4 +180,5 @@ void run_bench_statistics_tests(void)
 	RUN_TEST(test_Percentile_ZeroAndHundred_ReturnMinimumAndMaximum);
 	RUN_TEST(test_NowNanoseconds_TwoCalls_AreMonotonic);
 	RUN_TEST(test_PeakRssKilobytes_Always_ReturnsPositive);
+	RUN_TEST(test_CurrentRssKilobytes_Always_ReturnsPositive);
 }
