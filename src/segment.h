@@ -27,6 +27,8 @@ typedef struct ym_slab_s
 	uint16_t class_index;
 	uint8_t strategy;                 /* YM_STRATEGY_A, _B or _C, see section 8 */
 	uint8_t in_full;                  /* 1 when on the heap's full list, owner thread only */
+	uint8_t head_offset;              /* distance in slabs from the span head, 0 for heads and single slabs */
+	uint8_t span_slabs;               /* heads: number of slabs in the span (1 for single slabs) */
 	_Atomic(struct ym_heap_s*) owner; /* written once when the slab is initialised; read by any thread, see 5.1 */
 	char* start;                      /* first object */
 	struct ym_slab_s* next;           /* heap class list, owner thread only */
@@ -76,13 +78,26 @@ ym_segment_t* ym_segment_create(struct ym_heap_s* heap);
 /* Releases the segment memory back to the OS. */
 void ym_segment_destroy(ym_segment_t* segment);
 
-/* Takes the lowest-index free slab, clears its bit, decrements
- * free_slab_count, zeroes its metadata struct, returns it. NULL when no
- * slab is free. */
+/* Takes the lowest run of count consecutive free slabs (count 1 to 63),
+ * clears their bits, decrements free_slab_count, zeroes the metadata of every
+ * slab in the run, writes span_slabs into the head and head_offset into the
+ * followers, and returns the head. NULL when no such run exists. */
+ym_slab_t* ym_segment_take_span(ym_segment_t* segment, unsigned count);
+
+/* Gives a span back: asserts the head is a head (head_offset 0, index not 0,
+ * span_slabs at least 1) and that the run's bits are clear, sets the bits
+ * again, increments free_slab_count by span_slabs, clears the followers'
+ * head_offset. */
+void ym_segment_return_span(ym_slab_t* head);
+
+/* 1 when a run of count consecutive free slabs exists, 0 otherwise. No side
+ * effects. */
+int ym_segment_can_take_span(const ym_segment_t* segment, unsigned count);
+
+/* Takes the lowest-index free slab: ym_segment_take_span(segment, 1). */
 ym_slab_t* ym_segment_take_slab(ym_segment_t* segment);
 
-/* Gives a slab back: asserts its bit is clear and its index is not 0, sets
- * the bit, increments free_slab_count. */
+/* Gives a slab back: ym_segment_return_span(slab). */
 void ym_segment_return_slab(ym_slab_t* slab);
 
 /* Segment containing pointer: mask off the low YM_SEGMENT_SHIFT bits. */
@@ -97,10 +112,12 @@ YM_INLINE size_t ym_slab_index_of(const ym_segment_t* segment, const void* point
 	return (size_t)(((uintptr_t)pointer - (uintptr_t)segment) >> YM_SLAB_SHIFT);
 }
 
-/* Slab metadata for the slab containing pointer. */
+/* Slab metadata for the slab containing pointer, stepped back to the head of
+ * the span the slab belongs to via head_offset (12.1). */
 YM_INLINE ym_slab_t* ym_slab_of(ym_segment_t* segment, const void* pointer)
 {
-	return &segment->slabs[ym_slab_index_of(segment, pointer)];
+	ym_slab_t* slab = &segment->slabs[ym_slab_index_of(segment, pointer)];
+	return slab - slab->head_offset;
 }
 
 /* First byte of the slab with the given index. */

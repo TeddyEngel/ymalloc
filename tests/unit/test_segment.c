@@ -190,6 +190,105 @@ void test_SegmentSlabStart_Index_IsSlabAlignedAndWritable(void)
 	ym_segment_destroy(segment);
 }
 
+void test_SegmentTakeSpan_CountFour_ReturnsHeadAtIndexOneAndClearsFourBits(void)
+{
+	// Arrange
+	ym_segment_t* segment = ym_segment_create(NULL);
+	TEST_ASSERT_NOT_NULL(segment);
+
+	// Act
+	ym_slab_t* head = ym_segment_take_span(segment, 4);
+
+	// Assert
+	TEST_ASSERT_EQUAL_PTR(&segment->slabs[1], head);
+	TEST_ASSERT_EQUAL_UINT(59, segment->free_slab_count);
+	TEST_ASSERT_EQUAL_UINT64(~((uint64_t)1 | ((uint64_t)0xF << 1)), segment->free_slab_mask);
+	TEST_ASSERT_EQUAL_UINT64((uint64_t)1 << 5, segment->free_slab_mask & ((uint64_t)1 << 5));
+	TEST_ASSERT_EQUAL_UINT(4, head->span_slabs);
+	TEST_ASSERT_EQUAL_UINT(0, head->head_offset);
+	TEST_ASSERT_EQUAL_UINT(1, segment->slabs[2].head_offset);
+	TEST_ASSERT_EQUAL_UINT(2, segment->slabs[3].head_offset);
+	TEST_ASSERT_EQUAL_UINT(3, segment->slabs[4].head_offset);
+
+	ym_segment_destroy(segment);
+}
+
+void test_SlabOf_PointerInSpanFollower_ReturnsHead(void)
+{
+	// Arrange
+	ym_segment_t* segment = ym_segment_create(NULL);
+	TEST_ASSERT_NOT_NULL(segment);
+	ym_slab_t* head = ym_segment_take_span(segment, 3);
+	TEST_ASSERT_NOT_NULL(head);
+	const void* pointer = ym_segment_slab_start(segment, 3) + 100;
+
+	// Act
+	ym_slab_t* slab = ym_slab_of(segment, pointer);
+
+	// Assert
+	TEST_ASSERT_EQUAL_PTR(head, slab);
+
+	ym_segment_destroy(segment);
+}
+
+void test_SegmentTakeSpan_NoRunLongEnough_ReturnsNull(void)
+{
+	// Arrange
+	ym_segment_t* segment = ym_segment_create(NULL);
+	TEST_ASSERT_NOT_NULL(segment);
+	for (size_t index = 0; index < 61; index++)
+		TEST_ASSERT_NOT_NULL(ym_segment_take_slab(segment));
+	ym_segment_return_slab(&segment->slabs[10]);
+	ym_segment_return_slab(&segment->slabs[12]);
+	uint32_t free_slab_count_before = segment->free_slab_count;
+
+	// Act
+	ym_slab_t* span = ym_segment_take_span(segment, 3);
+
+	// Assert
+	TEST_ASSERT_NULL(span);
+	TEST_ASSERT_EQUAL_UINT(free_slab_count_before, segment->free_slab_count);
+
+	ym_segment_destroy(segment);
+}
+
+void test_SegmentReturnSpan_ThenTakeSpan_ReusesRunAndClearsFollowerOffsets(void)
+{
+	// Arrange
+	ym_segment_t* segment = ym_segment_create(NULL);
+	TEST_ASSERT_NOT_NULL(segment);
+	ym_slab_t* head = ym_segment_take_span(segment, 4);
+	TEST_ASSERT_NOT_NULL(head);
+	ym_slab_t* single_slab = ym_segment_take_slab(segment);
+	TEST_ASSERT_NOT_NULL(single_slab);
+	TEST_ASSERT_EQUAL_PTR(&segment->slabs[5], single_slab);
+
+	// Act and Assert
+	ym_segment_return_span(head);
+	TEST_ASSERT_EQUAL_UINT(62, segment->free_slab_count);
+	TEST_ASSERT_EQUAL_UINT(0, segment->slabs[2].head_offset);
+	TEST_ASSERT_EQUAL_UINT(0, segment->slabs[3].head_offset);
+	TEST_ASSERT_EQUAL_UINT(0, segment->slabs[4].head_offset);
+
+	ym_slab_t* reused_head = ym_segment_take_span(segment, 4);
+	TEST_ASSERT_EQUAL_PTR(&segment->slabs[1], reused_head);
+
+	ym_segment_destroy(segment);
+}
+
+void test_SegmentCanTakeSpan_RunAvailable_ReturnsOne(void)
+{
+	// Arrange
+	ym_segment_t* segment = ym_segment_create(NULL);
+	TEST_ASSERT_NOT_NULL(segment);
+
+	// Act and Assert
+	TEST_ASSERT_EQUAL_INT(1, ym_segment_can_take_span(segment, 32));
+	TEST_ASSERT_EQUAL_INT(0, ym_segment_can_take_span(segment, 64));
+
+	ym_segment_destroy(segment);
+}
+
 void run_segment_tests(void)
 {
 	RUN_TEST(test_SegmentCreate_Always_IsSegmentAligned);
@@ -202,4 +301,9 @@ void run_segment_tests(void)
 	RUN_TEST(test_SegmentReturnSlab_ThenTake_ReturnsSameSlab);
 	RUN_TEST(test_SegmentOfSlab_Metadata_ReturnsOwningSegment);
 	RUN_TEST(test_SegmentSlabStart_Index_IsSlabAlignedAndWritable);
+	RUN_TEST(test_SegmentTakeSpan_CountFour_ReturnsHeadAtIndexOneAndClearsFourBits);
+	RUN_TEST(test_SlabOf_PointerInSpanFollower_ReturnsHead);
+	RUN_TEST(test_SegmentTakeSpan_NoRunLongEnough_ReturnsNull);
+	RUN_TEST(test_SegmentReturnSpan_ThenTakeSpan_ReusesRunAndClearsFollowerOffsets);
+	RUN_TEST(test_SegmentCanTakeSpan_RunAvailable_ReturnsOne);
 }
