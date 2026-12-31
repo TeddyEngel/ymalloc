@@ -48,6 +48,7 @@ set(YM_SOURCES
   src/slab_cache.c
   src/slab.c
   src/platform/os.c
+  src/platform/lock.c
 )
 
 add_library(ymalloc_core STATIC ${YM_SOURCES})
@@ -70,6 +71,7 @@ add_executable(test_all
   tests/unit/test_slab.c
   tests/unit/test_slab_cache.c
   tests/unit/test_os.c
+  tests/unit/test_lock.c
   tests/unit/test_bench_statistics.c
   tests/unit/test_bench_random.c
   tests/unit/test_bench_allocator.c
@@ -91,6 +93,7 @@ function(ym_add_stress_test name)
 endfunction()
 
 ym_add_stress_test(stress_slab_cache)
+ym_add_stress_test(stress_lock)
 
 add_executable(ym_bench
   benchmarks/ym_bench.c
