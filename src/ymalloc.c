@@ -17,12 +17,23 @@
 static YM_NOINLINE void* malloc_generic(ym_heap_t* heap, size_t size)
 {
 	if (size > YM_MEDIUM_SIZE_MAXIMUM)
-		return ym_large_allocate(size);
+	{
+		void* region = ym_large_allocate(size);
+		if (region == NULL)
+		{
+			errno = ENOMEM;
+			return NULL;
+		}
+		return region;
+	}
 	if (heap == &ym_empty_heap)
 	{
 		heap = ym_heap_bind();
 		if (heap == NULL)
+		{
+			errno = ENOMEM;
 			return NULL;
+		}
 	}
 	unsigned class_index = ym_size_class_of(size);
 	if (size > YM_DIRECT_SIZE_MAXIMUM)
@@ -31,7 +42,10 @@ static YM_NOINLINE void* malloc_generic(ym_heap_t* heap, size_t size)
 		if (slab != NULL && slab->free != NULL)
 			return ym_slab_pop(slab);
 	}
-	return ym_heap_allocate_slow(heap, class_index);
+	void* block = ym_heap_allocate_slow(heap, class_index);
+	if (block == NULL)
+		errno = ENOMEM;
+	return block;
 }
 
 YM_HOT void* ym_malloc(size_t size)
@@ -105,4 +119,26 @@ void ym_thread_flush(void)
 	ym_heap_t* heap = ym_heap_thread();
 	if (heap != &ym_empty_heap)
 		ym_heap_flush_remote(heap);
+}
+void* ym_realloc(void* pointer, size_t size)
+{
+	if (pointer == NULL)
+		return ym_malloc(size);
+	if (size == 0)
+	{
+		ym_free(pointer);
+		return ym_malloc(0);
+	}
+	size_t usable = ym_usable_size(pointer);
+	if (size <= usable && size >= usable / 2)
+		return pointer;
+	void* new_pointer = ym_malloc(size);
+	if (new_pointer == NULL)
+	{
+		errno = ENOMEM;
+		return NULL;
+	}
+	memcpy(new_pointer, pointer, (usable < size) ? usable : size);
+	ym_free(pointer);
+	return new_pointer;
 }

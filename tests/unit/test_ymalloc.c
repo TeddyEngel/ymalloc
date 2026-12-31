@@ -1020,6 +1020,162 @@ void test_Calloc_ZeroCount_ReturnsFreeablePointer(void)
 	ym_free(pointer);
 }
 
+void test_Malloc_ImpossibleSize_ReturnsNullAndSetsEnomem(void)
+{
+	// Arrange
+	errno = 0;
+
+	// Act
+	void* pointer = ym_malloc(SIZE_MAX);
+
+	// Assert
+	TEST_ASSERT_NULL(pointer);
+	TEST_ASSERT_EQUAL_INT_MESSAGE(ENOMEM, errno, "errno");
+}
+
+typedef struct
+{
+	void* pointer;
+} ym_realloc_thread_result_t;
+
+static void* allocate_two_hundred_bytes_thread(void* argument)
+{
+	ym_realloc_thread_result_t* result = argument;
+	result->pointer = ym_malloc(200);
+	return NULL;
+}
+
+void test_Realloc_NullPointer_BehavesLikeMalloc(void)
+{
+	// Act
+	void* pointer = ym_realloc(NULL, 100);
+
+	// Assert
+	TEST_ASSERT_NOT_NULL(pointer);
+	memset(pointer, 0xAB, 100);
+	ym_free(pointer);
+}
+
+void test_Realloc_ZeroSize_FreesAndReturnsMinimumBlock(void)
+{
+	// Arrange
+	void* pointer = ym_malloc(100);
+	TEST_ASSERT_NOT_NULL(pointer);
+
+	// Act
+	void* resized = ym_realloc(pointer, 0);
+
+	// Assert
+	TEST_ASSERT_NOT_NULL(resized);
+	ym_free(resized);
+}
+
+void test_Realloc_ShrinkWithinHalfOfUsable_ReturnsSamePointer(void)
+{
+	// Arrange
+	void* pointer = ym_malloc(1000);
+	TEST_ASSERT_NOT_NULL(pointer);
+	TEST_ASSERT_EQUAL_UINT32_MESSAGE(1024, (uint32_t)ym_usable_size(pointer), "usable size");
+
+	// Act
+	void* resized = ym_realloc(pointer, 600);
+
+	// Assert
+	TEST_ASSERT_EQUAL_PTR_MESSAGE(pointer, resized, "same pointer kept");
+	ym_free(resized);
+}
+
+void test_Realloc_ShrinkBelowHalf_MovesAndKeepsPrefix(void)
+{
+	// Arrange
+	void* pointer = ym_malloc(1000);
+	TEST_ASSERT_NOT_NULL(pointer);
+	for (size_t index = 0; index < 1000; index++)
+		((unsigned char*)pointer)[index] = (unsigned char)(index & 0xFF);
+
+	// Act
+	void* resized = ym_realloc(pointer, 100);
+
+	// Assert
+	TEST_ASSERT_NOT_NULL(resized);
+	TEST_ASSERT_NOT_EQUAL_MESSAGE(pointer, resized, "block moved");
+	for (size_t index = 0; index < 100; index++)
+		TEST_ASSERT_EQUAL_INT_MESSAGE((int)(index & 0xFF), ((unsigned char*)resized)[index], "prefix intact");
+	ym_free(resized);
+}
+
+void test_Realloc_GrowAcrossSmallMediumAndLarge_PreservesContents(void)
+{
+	// Arrange
+	const size_t sizes[] = {50, 5000, 70000, 300000, 3 * 1024 * 1024};
+	const size_t size_count = sizeof(sizes) / sizeof(sizes[0]);
+	void* pointer = ym_malloc(sizes[0]);
+	TEST_ASSERT_NOT_NULL(pointer);
+	for (size_t index = 0; index < sizes[0]; index++)
+		((unsigned char*)pointer)[index] = (unsigned char)(index & 0xFF);
+
+	for (size_t step = 1; step < size_count; step++)
+	{
+		// Act
+		pointer = ym_realloc(pointer, sizes[step]);
+		TEST_ASSERT_NOT_NULL(pointer);
+
+		// Assert: everything written before the grow survives it
+		for (size_t index = 0; index < sizes[step - 1]; index++)
+			TEST_ASSERT_EQUAL_INT_MESSAGE((int)(index & 0xFF), ((unsigned char*)pointer)[index],
+				"previous contents preserved");
+
+		// Write a pattern over the whole block; the next grow must keep it
+		for (size_t index = 0; index < sizes[step]; index++)
+			((unsigned char*)pointer)[index] = (unsigned char)(index & 0xFF);
+	}
+	ym_free(pointer);
+}
+
+void test_Realloc_ImpossibleSize_ReturnsNullAndKeepsOriginal(void)
+{
+	// Arrange
+	void* pointer = ym_malloc(64);
+	TEST_ASSERT_NOT_NULL(pointer);
+	for (size_t index = 0; index < 64; index++)
+		((unsigned char*)pointer)[index] = (unsigned char)(index ^ 0x5A);
+	errno = 0;
+
+	// Act
+	void* resized = ym_realloc(pointer, SIZE_MAX - 10);
+
+	// Assert
+	TEST_ASSERT_NULL(resized);
+	TEST_ASSERT_EQUAL_INT_MESSAGE(ENOMEM, errno, "errno");
+	for (size_t index = 0; index < 64; index++)
+		TEST_ASSERT_EQUAL_INT_MESSAGE((int)(index ^ 0x5A), ((unsigned char*)pointer)[index],
+			"original block untouched");
+	ym_free(pointer);
+}
+
+void test_Realloc_PointerFromOtherThread_Works(void)
+{
+	// Arrange
+	ym_realloc_thread_result_t result;
+	memset(&result, 0, sizeof(result));
+	pthread_t worker;
+	pthread_create(&worker, NULL, allocate_two_hundred_bytes_thread, &result);
+	pthread_join(worker, NULL);
+	TEST_ASSERT_NOT_NULL(result.pointer);
+	for (size_t index = 0; index < 200; index++)
+		((unsigned char*)result.pointer)[index] = (unsigned char)(index & 0xFF);
+
+	// Act
+	void* resized = ym_realloc(result.pointer, 20000);
+
+	// Assert
+	TEST_ASSERT_NOT_NULL(resized);
+	for (size_t index = 0; index < 200; index++)
+		TEST_ASSERT_EQUAL_INT_MESSAGE((int)(index & 0xFF), ((unsigned char*)resized)[index],
+			"content preserved");
+	ym_free(resized);
+}
+
 void run_ymalloc_tests(void)
 {
 	RUN_TEST(test_Malloc_EverySmallSize_ReturnsWritableAlignedMemory);
@@ -1048,4 +1204,12 @@ void run_ymalloc_tests(void)
 	RUN_TEST(test_Calloc_LargeRegionFromCache_IsZeroed);
 	RUN_TEST(test_Calloc_Overflow_ReturnsNullAndSetsEnomem);
 	RUN_TEST(test_Calloc_ZeroCount_ReturnsFreeablePointer);
+	RUN_TEST(test_Malloc_ImpossibleSize_ReturnsNullAndSetsEnomem);
+	RUN_TEST(test_Realloc_NullPointer_BehavesLikeMalloc);
+	RUN_TEST(test_Realloc_ZeroSize_FreesAndReturnsMinimumBlock);
+	RUN_TEST(test_Realloc_ShrinkWithinHalfOfUsable_ReturnsSamePointer);
+	RUN_TEST(test_Realloc_ShrinkBelowHalf_MovesAndKeepsPrefix);
+	RUN_TEST(test_Realloc_GrowAcrossSmallMediumAndLarge_PreservesContents);
+	RUN_TEST(test_Realloc_ImpossibleSize_ReturnsNullAndKeepsOriginal);
+	RUN_TEST(test_Realloc_PointerFromOtherThread_Works);
 }

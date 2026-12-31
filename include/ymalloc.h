@@ -23,6 +23,15 @@ size_t ym_usable_size(const void* pointer);
  * refuses memory. */
 void* ym_calloc(size_t count, size_t size);
 
+/* Reallocates pointer to size bytes (docs/DESIGN.md 12.4). A NULL pointer
+ * behaves like ym_malloc(size); size 0 frees the block and returns
+ * ym_malloc(0). When size fits the current usable size and is at least half
+ * of it, the same pointer is returned. Otherwise the contents up to
+ * min(usable, size) are copied into a new block. Returns NULL and sets errno
+ * to ENOMEM when the size is impossible or the OS refuses memory; the
+ * original block is left untouched. */
+void* ym_realloc(void* pointer, size_t size);
+
 /* Flushes the calling thread's remote free cache. */
 void ym_thread_flush(void);
 
