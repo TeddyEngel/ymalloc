@@ -141,6 +141,11 @@ void test_SlabCarve_ObjectLargerThanPage_CarvesOne(void)
 	/* The second block carves once the first is taken out again. */
 	TEST_ASSERT_NOT_NULL(ym_slab_pop(slab));
 	TEST_ASSERT_EQUAL_UINT(1, ym_slab_carve(slab, NULL, 0));
+	TEST_ASSERT_NOT_NULL(slab->free);
+
+	/* Carving requires an empty free list, so take the second block out
+	 * before carving again. */
+	TEST_ASSERT_NOT_NULL(ym_slab_pop(slab));
 	TEST_ASSERT_TRUE(ym_slab_is_fully_carved(slab));
 	TEST_ASSERT_EQUAL_UINT(0, ym_slab_carve(slab, NULL, 0));
 
