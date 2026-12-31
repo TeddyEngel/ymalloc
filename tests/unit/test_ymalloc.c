@@ -302,18 +302,29 @@ void test_Malloc_SlabFull_MovesToFullListAndBackOnFree(void)
 
 	// Arrange
 	ym_heap_library_initialize();
-	void* pointers[9];
+	/* The 8192-byte class spans YM_SPAN_MINIMUM_OBJECTS blocks; the array
+	 * bound covers that span plus the allocation that watches it. */
+	void* pointers[YM_SPAN_MINIMUM_OBJECTS + 1];
 
-	// Act: nine 8192-byte objects; one slab holds exactly eight
-	for (int index = 0; index < 9; index++)
+	// Act: one allocation reveals the span size from the slab's reserved field
+	pointers[0] = ym_malloc(8192);
+	TEST_ASSERT_NOT_NULL(pointers[0]);
+	ym_slab_t* first = ym_slab_of(ym_segment_of(pointers[0]), pointers[0]);
+	uint32_t span_objects = first->reserved;
+	TEST_ASSERT_TRUE_MESSAGE(span_objects <= YM_SPAN_MINIMUM_OBJECTS, "span fits the array bound");
+
+	for (uint32_t index = 1; index < span_objects; index++)
 	{
 		pointers[index] = ym_malloc(8192);
 		TEST_ASSERT_NOT_NULL(pointers[index]);
 	}
-	ym_heap_t* heap = ym_heap_thread();
-	ym_slab_t* first = ym_slab_of(ym_segment_of(pointers[0]), pointers[0]);
 
-	// Assert: the first slab is full and on the full list
+	// Act: one more allocation finds the span full and moves it to the full list
+	pointers[span_objects] = ym_malloc(8192);
+	TEST_ASSERT_NOT_NULL(pointers[span_objects]);
+	ym_heap_t* heap = ym_heap_thread();
+
+	// Assert: the first span is full and on the full list
 	TEST_ASSERT_EQUAL_UINT(1, first->in_full);
 	TEST_ASSERT_EQUAL_PTR(first, heap->queues[class_index].full);
 
@@ -325,7 +336,7 @@ void test_Malloc_SlabFull_MovesToFullListAndBackOnFree(void)
 	TEST_ASSERT_EQUAL_PTR(first, heap->queues[class_index].active);
 
 	// Act: free the rest so the heap stays clean for later tests
-	for (int index = 1; index < 9; index++)
+	for (uint32_t index = 1; index <= span_objects; index++)
 		ym_free(pointers[index]);
 }
 
@@ -333,14 +344,19 @@ void test_Malloc_SlabFull_MovesToFullListAndBackOnFree(void)
  * main thread, so the workers record facts and the test asserts them. */
 typedef struct ym_remote_free_result_s
 {
-	void* pointers[8];
+	/* The 8192-byte class spans YM_SPAN_MINIMUM_OBJECTS blocks; the actual
+	 * count is derived from the slab's reserved field at runtime. */
+	void* pointers[YM_SPAN_MINIMUM_OBJECTS];
+	uint32_t span_objects;
 	int same_slab;
 	int sets_equal;
 } ym_remote_free_result_t;
 
 typedef struct ym_notify_result_s
 {
-	void* pointers[16];
+	/* Two spans' worth: the test fills two spans so the second is full and
+	 * active, forcing the next allocation through the slow path. */
+	void* pointers[2 * YM_SPAN_MINIMUM_OBJECTS];
 	void* target;
 	void* reused;
 } ym_notify_result_t;
@@ -350,11 +366,11 @@ typedef struct ym_heap_reuse_result_s
 	ym_heap_t* heap;
 } ym_heap_reuse_result_t;
 
-static void* free_eight_pointers_thread(void* argument)
+static void* free_span_pointers_thread(void* argument)
 {
-	void** pointers = (void**)argument;
-	for (int index = 0; index < 8; index++)
-		ym_free(pointers[index]);
+	ym_remote_free_result_t* result = argument;
+	for (uint32_t index = 0; index < result->span_objects; index++)
+		ym_free(result->pointers[index]);
 	return NULL;
 }
 
@@ -365,18 +381,27 @@ static void* remote_free_owner_thread(void* argument)
 {
 	ym_remote_free_result_t* result = argument;
 
-	// Allocate eight 8192-byte objects: one slab holds exactly eight
-	for (int index = 0; index < 8; index++)
+	// One allocation reveals the span size from the slab's reserved field
+	result->pointers[0] = ym_malloc(8192);
+	if (result->pointers[0] == NULL)
+		return NULL;
+	ym_slab_t* slab = ym_slab_of(ym_segment_of(result->pointers[0]), result->pointers[0]);
+	uint32_t span_objects = slab->reserved;
+	if (span_objects > YM_SPAN_MINIMUM_OBJECTS)
+		return NULL;
+	result->span_objects = span_objects;
+
+	// Fill the span with 8192-byte objects
+	for (uint32_t index = 1; index < span_objects; index++)
 	{
 		result->pointers[index] = ym_malloc(8192);
 		if (result->pointers[index] == NULL)
 			return NULL;
 	}
 
-	// Record whether all eight share one slab
-	ym_slab_t* slab = ym_slab_of(ym_segment_of(result->pointers[0]), result->pointers[0]);
+	// Record whether all blocks share one span
 	result->same_slab = 1;
-	for (int index = 1; index < 8; index++)
+	for (uint32_t index = 1; index < span_objects; index++)
 	{
 		ym_slab_t* other = ym_slab_of(ym_segment_of(result->pointers[index]), result->pointers[index]);
 		if (other != slab)
@@ -386,27 +411,27 @@ static void* remote_free_owner_thread(void* argument)
 		}
 	}
 
-	// Another thread frees all eight
+	// Another thread frees every block of the span
 	pthread_t free_thread;
-	pthread_create(&free_thread, NULL, free_eight_pointers_thread, result->pointers);
+	pthread_create(&free_thread, NULL, free_span_pointers_thread, result);
 	pthread_join(free_thread, NULL);
 
 	// Allocate again and compare the two sets of pointers
-	void* second[8];
-	for (int index = 0; index < 8; index++)
+	void* second[YM_SPAN_MINIMUM_OBJECTS];
+	for (uint32_t index = 0; index < span_objects; index++)
 		second[index] = ym_malloc(8192);
 
-	uintptr_t first_sorted[8];
-	uintptr_t second_sorted[8];
-	for (int index = 0; index < 8; index++)
+	uintptr_t first_sorted[YM_SPAN_MINIMUM_OBJECTS];
+	uintptr_t second_sorted[YM_SPAN_MINIMUM_OBJECTS];
+	for (uint32_t index = 0; index < span_objects; index++)
 	{
 		first_sorted[index] = (uintptr_t)result->pointers[index];
 		second_sorted[index] = (uintptr_t)second[index];
 	}
-	qsort(first_sorted, 8, sizeof(uintptr_t), compare_uintptr_ascending);
-	qsort(second_sorted, 8, sizeof(uintptr_t), compare_uintptr_ascending);
+	qsort(first_sorted, span_objects, sizeof(uintptr_t), compare_uintptr_ascending);
+	qsort(second_sorted, span_objects, sizeof(uintptr_t), compare_uintptr_ascending);
 	result->sets_equal = 1;
-	for (int index = 0; index < 8; index++)
+	for (uint32_t index = 0; index < span_objects; index++)
 	{
 		if (first_sorted[index] != second_sorted[index])
 		{
@@ -416,7 +441,7 @@ static void* remote_free_owner_thread(void* argument)
 	}
 
 	// Free everything so the heap returns to the pool empty
-	for (int index = 0; index < 8; index++)
+	for (uint32_t index = 0; index < span_objects; index++)
 		ym_free(second[index]);
 	return NULL;
 }
@@ -449,10 +474,21 @@ static void* remote_full_slab_owner_thread(void* argument)
 {
 	ym_notify_result_t* result = argument;
 
-	/* Allocate sixteen 8192-byte objects; both slabs are full after eight
-	 * each, so the second slab's free list is empty and the next allocation
-	 * has to collect the remotely freed block. */
-	for (int index = 0; index < 16; index++)
+	/* One allocation reveals the span size from the slab's reserved field.
+	 * Fill two spans: starting the second span watches the first and moves
+	 * it to the full list, and the second ends up full and active, so the
+	 * next allocation runs the slow path, drains the notification and
+	 * collects the remotely freed block from the first span. */
+	result->pointers[0] = ym_malloc(8192);
+	if (result->pointers[0] == NULL)
+		return NULL;
+	ym_slab_t* slab = ym_slab_of(ym_segment_of(result->pointers[0]), result->pointers[0]);
+	uint32_t span_objects = slab->reserved;
+	if (span_objects > YM_SPAN_MINIMUM_OBJECTS)
+		return NULL;
+
+	uint32_t total_objects = 2 * span_objects;
+	for (uint32_t index = 1; index < total_objects; index++)
 	{
 		result->pointers[index] = ym_malloc(8192);
 		if (result->pointers[index] == NULL)
@@ -469,7 +505,7 @@ static void* remote_full_slab_owner_thread(void* argument)
 	result->reused = ym_malloc(8192);
 
 	// Free everything so the heap returns to the pool empty
-	for (int index = 1; index < 16; index++)
+	for (uint32_t index = 1; index < total_objects; index++)
 		ym_free(result->pointers[index]);
 	ym_free(result->reused);
 	return NULL;
@@ -542,10 +578,14 @@ static void batch_handshake_initialize(ym_batch_handshake_t* handshake)
 	handshake->phase = 0;
 }
 
+#define BATCH_BELOW_LIMIT_FREED_COUNT 8 /* below the 32-entry batch limit */
+
 typedef struct ym_batch_below_limit_result_s
 {
+	/* The 8192-byte class spans YM_SPAN_MINIMUM_OBJECTS blocks; the actual
+	 * count is derived from the slab's reserved field at runtime. */
 	ym_batch_handshake_t handshake;
-	void* pointers[8];
+	void* pointers[YM_SPAN_MINIMUM_OBJECTS];
 	ym_slab_t* slab;
 	uintptr_t bits_before_flush;
 	uintptr_t bits_after_flush;
@@ -563,7 +603,7 @@ static void* batch_below_limit_freer_thread(void* argument)
 	pthread_mutex_lock(&result->handshake.mutex);
 	while (result->handshake.phase < 1)
 		pthread_cond_wait(&result->handshake.freer_condition, &result->handshake.mutex);
-	for (int index = 0; index < 8; index++)
+	for (int index = 0; index < BATCH_BELOW_LIMIT_FREED_COUNT; index++)
 		ym_free(result->pointers[index]);
 	result->handshake.phase = 2;
 	pthread_cond_broadcast(&result->handshake.owner_condition);
@@ -580,13 +620,21 @@ static void* batch_below_limit_owner_thread(void* argument)
 {
 	ym_batch_below_limit_result_t* result = argument;
 
-	for (int index = 0; index < 8; index++)
+	/* One allocation reveals the span size from the slab's reserved field;
+	 * fill the span so the next allocation has to collect. */
+	result->pointers[0] = ym_malloc(8192);
+	if (result->pointers[0] == NULL)
+		return NULL;
+	result->slab = ym_slab_of(ym_segment_of(result->pointers[0]), result->pointers[0]);
+	uint32_t span_objects = result->slab->reserved;
+	if (span_objects > YM_SPAN_MINIMUM_OBJECTS)
+		return NULL;
+	for (uint32_t index = 1; index < span_objects; index++)
 	{
 		result->pointers[index] = ym_malloc(8192);
 		if (result->pointers[index] == NULL)
 			return NULL;
 	}
-	result->slab = ym_slab_of(ym_segment_of(result->pointers[0]), result->pointers[0]);
 
 	pthread_t freer;
 	pthread_create(&freer, NULL, batch_below_limit_freer_thread, result);
@@ -605,21 +653,22 @@ static void* batch_below_limit_owner_thread(void* argument)
 	pthread_mutex_unlock(&result->handshake.mutex);
 	pthread_join(freer, NULL);
 
-	void* second[8];
-	for (int index = 0; index < 8; index++)
+	/* The span is full, so these allocations collect the flushed blocks. */
+	void* second[BATCH_BELOW_LIMIT_FREED_COUNT];
+	for (int index = 0; index < BATCH_BELOW_LIMIT_FREED_COUNT; index++)
 		second[index] = ym_malloc(8192);
 
-	uintptr_t first_sorted[8];
-	uintptr_t second_sorted[8];
-	for (int index = 0; index < 8; index++)
+	uintptr_t first_sorted[BATCH_BELOW_LIMIT_FREED_COUNT];
+	uintptr_t second_sorted[BATCH_BELOW_LIMIT_FREED_COUNT];
+	for (int index = 0; index < BATCH_BELOW_LIMIT_FREED_COUNT; index++)
 	{
 		first_sorted[index] = (uintptr_t)result->pointers[index];
 		second_sorted[index] = (uintptr_t)second[index];
 	}
-	qsort(first_sorted, 8, sizeof(uintptr_t), compare_uintptr_ascending);
-	qsort(second_sorted, 8, sizeof(uintptr_t), compare_uintptr_ascending);
+	qsort(first_sorted, BATCH_BELOW_LIMIT_FREED_COUNT, sizeof(uintptr_t), compare_uintptr_ascending);
+	qsort(second_sorted, BATCH_BELOW_LIMIT_FREED_COUNT, sizeof(uintptr_t), compare_uintptr_ascending);
 	result->sets_equal = 1;
-	for (int index = 0; index < 8; index++)
+	for (int index = 0; index < BATCH_BELOW_LIMIT_FREED_COUNT; index++)
 	{
 		if (first_sorted[index] != second_sorted[index])
 		{
@@ -628,7 +677,7 @@ static void* batch_below_limit_owner_thread(void* argument)
 		}
 	}
 
-	for (int index = 0; index < 8; index++)
+	for (int index = 0; index < BATCH_BELOW_LIMIT_FREED_COUNT; index++)
 		ym_free(second[index]);
 	return NULL;
 }
@@ -729,12 +778,19 @@ void test_RemoteFree_ReachingBatchLimit_FlushesAutomatically(void)
 	TEST_ASSERT_TRUE(result.bits_after_limit != 0);
 }
 
+/* One more distinct slab than the remote cache has entries, so the last
+ * free forces an eviction flush. */
+#define EVICTION_SAMPLE_COUNT 17
+
 typedef struct ym_batch_eviction_result_s
 {
 	ym_batch_handshake_t handshake;
-	void* pointers[136];
-	void* samples[17];
-	ym_slab_t* slabs[17];
+	/* The 8192-byte class spans YM_SPAN_MINIMUM_OBJECTS blocks; the stride
+	 * between span heads is derived from the slab's reserved field, so the
+	 * array holds one block per span plus the first block of the last. */
+	void* pointers[(EVICTION_SAMPLE_COUNT - 1) * YM_SPAN_MINIMUM_OBJECTS + 1];
+	void* samples[EVICTION_SAMPLE_COUNT];
+	ym_slab_t* slabs[EVICTION_SAMPLE_COUNT];
 	int slabs_distinct;
 	int at_least_one_set;
 } ym_batch_eviction_result_t;
@@ -749,7 +805,7 @@ static void* batch_eviction_freer_thread(void* argument)
 	pthread_mutex_lock(&result->handshake.mutex);
 	while (result->handshake.phase < 1)
 		pthread_cond_wait(&result->handshake.freer_condition, &result->handshake.mutex);
-	for (int index = 0; index < 17; index++)
+	for (int index = 0; index < EVICTION_SAMPLE_COUNT; index++)
 		ym_free(result->samples[index]);
 	result->handshake.phase = 2;
 	pthread_cond_broadcast(&result->handshake.owner_condition);
@@ -763,16 +819,27 @@ static void* batch_eviction_owner_thread(void* argument)
 {
 	ym_batch_eviction_result_t* result = argument;
 
-	for (int index = 0; index < 136; index++)
+	/* One allocation reveals the span size from the slab's reserved field;
+	 * the stride between span heads is the span size. */
+	result->pointers[0] = ym_malloc(8192);
+	if (result->pointers[0] == NULL)
+		return NULL;
+	uint32_t stride = ym_slab_of(ym_segment_of(result->pointers[0]), result->pointers[0])->reserved;
+	if (stride > YM_SPAN_MINIMUM_OBJECTS)
+		return NULL;
+
+	uint32_t allocation_count = (EVICTION_SAMPLE_COUNT - 1) * stride + 1;
+	for (uint32_t index = 1; index < allocation_count; index++)
 	{
 		result->pointers[index] = ym_malloc(8192);
 		if (result->pointers[index] == NULL)
 			return NULL;
 	}
+
 	result->slabs_distinct = 1;
-	for (int index = 0; index < 17; index++)
+	for (int index = 0; index < EVICTION_SAMPLE_COUNT; index++)
 	{
-		result->samples[index] = result->pointers[index * 8];
+		result->samples[index] = result->pointers[(uint32_t)index * stride];
 		result->slabs[index] = ym_slab_of(ym_segment_of(result->samples[index]), result->samples[index]);
 		for (int other = 0; other < index; other++)
 		{
@@ -793,7 +860,7 @@ static void* batch_eviction_owner_thread(void* argument)
 	while (result->handshake.phase < 2)
 		pthread_cond_wait(&result->handshake.owner_condition, &result->handshake.mutex);
 	result->at_least_one_set = 0;
-	for (int index = 0; index < 17; index++)
+	for (int index = 0; index < EVICTION_SAMPLE_COUNT; index++)
 	{
 		uintptr_t bits = ym_atomic_load_acquire(&result->slabs[index]->remote_free) & ~YM_NOTIFY_MASK;
 		if (bits != 0)
@@ -805,12 +872,12 @@ static void* batch_eviction_owner_thread(void* argument)
 	pthread_join(freer, NULL);
 
 	/* Reclaim the remotely freed samples, then free everything locally. */
-	for (int index = 0; index < 17; index++)
+	for (int index = 0; index < EVICTION_SAMPLE_COUNT; index++)
 		ym_free(ym_malloc(8192));
-	for (int index = 0; index < 136; index++)
+	for (uint32_t index = 0; index < allocation_count; index++)
 	{
 		int is_sample = 0;
-		for (int sample = 0; sample < 17; sample++)
+		for (int sample = 0; sample < EVICTION_SAMPLE_COUNT; sample++)
 		{
 			if (result->pointers[index] == result->samples[sample])
 			{

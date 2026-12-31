@@ -21,9 +21,10 @@
 
 #include "heap.h"
 
-#define OBJECT_SIZE 8192        /* 8 objects per slab */
-#define OBJECTS_PER_ROUND 24    /* 3 slabs per round */
-#define REMOTE_PER_ROUND 12     /* handed to the freers, alternating slabs */
+#define OBJECT_SIZE 8192
+/* Whole spans filled per round so slabs reach the full list and bounce. The
+ * span size is derived from the slab's reserved field at run time. */
+#define SPANS_PER_ROUND 3
 #define FREER_COUNT 4
 #define DEFAULT_ROUNDS 20000
 #define WATCHDOG_STALE_SECONDS 10
@@ -152,7 +153,21 @@ int main(int argc, char** argv)
 #endif
 #endif
 
-	queue_capacity = (size_t)g_rounds * REMOTE_PER_ROUND;
+	/* Derive the span size from the slab's reserved field so each round
+	 * fills whole spans and slabs reach the full list. */
+	void* probe = ym_malloc(OBJECT_SIZE);
+	if (probe == NULL)
+	{
+		fprintf(stderr, "stress_notify_bounce: out of memory\n");
+		return 1;
+	}
+	uint32_t span_size = ym_slab_of(ym_segment_of(probe), probe)->reserved;
+	ym_free(probe);
+
+	long objects_per_round = (long)SPANS_PER_ROUND * span_size;
+	long remote_per_round = objects_per_round / 2;
+
+	queue_capacity = (size_t)g_rounds * (size_t)remote_per_round;
 	queue_storage = calloc(queue_capacity, sizeof(void*));
 	if (queue_storage == NULL)
 	{
@@ -177,10 +192,16 @@ int main(int argc, char** argv)
 		}
 	}
 
-	void* objects[OBJECTS_PER_ROUND];
+	void** objects = malloc((size_t)objects_per_round * sizeof(void*));
+	if (objects == NULL)
+	{
+		fprintf(stderr, "stress_notify_bounce: out of memory\n");
+		return 1;
+	}
+
 	for (long round = 0; round < g_rounds; round++)
 	{
-		for (int index = 0; index < OBJECTS_PER_ROUND; index++)
+		for (long index = 0; index < objects_per_round; index++)
 		{
 			objects[index] = ym_malloc(OBJECT_SIZE);
 			if (objects[index] == NULL)
@@ -193,7 +214,7 @@ int main(int argc, char** argv)
 		/* Hand every other object to a freer (alternating slabs) and free
 		 * the rest locally, interleaved: this bounces slabs off the full
 		 * list while remote frees and notifications are in flight. */
-		for (int index = 0; index < OBJECTS_PER_ROUND; index++)
+		for (long index = 0; index < objects_per_round; index++)
 		{
 			if ((index & 1) == 0)
 				queuePush(objects[index]);
@@ -230,6 +251,7 @@ int main(int argc, char** argv)
 		}
 	}
 
+	free(objects);
 	printf("stress_notify_bounce: OK %ld rounds\n", g_rounds);
 	return 0;
 }
