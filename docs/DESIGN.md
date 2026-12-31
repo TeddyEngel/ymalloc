@@ -530,3 +530,25 @@ The format lives in `src/trace_format.h`, shared by the recorder and the tools.
 The suggestion is then checked by replaying the trace with and without `--strategies`; a strategy is kept for a class only if the replay is faster. A strategy that never wins any benchmark row or replay is deleted (PLAN 2.9).
 
 Result: on the webserver trace (B suggested for 16 large classes) and the producer/consumer trace (C suggested for 16 classes) both strategies were slower than A and used about twice the peak RSS, so B and C were deleted. `ym_optimize --statistics` keeps printing the per-class statistics.
+
+## 14. Session 4: memory return and drop-in
+
+### 14.1 Platform calls
+
+```c
+void ym_os_decommit(void* address, size_t size);   /* pages may be dropped; contents are lost */
+void ym_os_recommit(void* address, size_t size);   /* before reusing decommitted pages */
+```
+
+macOS: `madvise(MADV_FREE_REUSABLE)` and `madvise(MADV_FREE_REUSE)` (the pair keeps the task's footprint accounting right). Linux: `madvise(MADV_DONTNEED)` and nothing. Both take page-aligned ranges.
+
+### 14.2 Purging retired spans
+
+- Each segment gets `uint64_t dirty_mask` (owner only): bit i set when slab i is free but its pages are still resident. `ym_segment_return_span` sets the span's bits and records `segment->retire_time` (the time of the newest retire). `ym_segment_take_span` clears the bits of the span it hands out; if any of its slabs is not dirty (decommitted), it calls `ym_os_recommit` on the span first.
+- Newly created segments start with `dirty_mask = 0`: their memory comes zeroed from the OS and nothing is resident yet, so they count as decommitted. Recommit of untouched memory is cheap.
+- `ym_heap_purge(heap, now, force)` (owner only) walks the heap's segments; for every segment whose `retire_time` is at least `YM_PURGE_DELAY` (10 ms) old, or always when `force`, it decommits every maximal run of dirty slabs in one call per run and clears those bits. A segment whose slabs are all free and clean after the purge is kept for reuse; the heap keeps at most `YM_SEGMENT_CACHE` (2) fully free segments and releases the others to the OS.
+- Triggers: the malloc slow path and the owner free slow path count calls in `heap->purge_tick`; every 64th call reads the clock and runs `ym_heap_purge(heap, now, 0)`. Thread exit runs `ym_heap_purge(heap, now, 1)`. `ym_collect()` (new public call) runs a forced purge on the calling thread's heap and a forced purge of the large cache.
+
+### 14.3 Large cache
+
+A region entering the large cache keeps its first page (the header) and decommits the rest once it has been cached for `YM_PURGE_DELAY`; the check runs whenever the cache lock is taken. Reusing a decommitted region recommits it. Fresh regions from the OS are already decommitted in this sense. `ym_calloc`'s zeroing rule does not change: only fresh OS regions skip the memset.
