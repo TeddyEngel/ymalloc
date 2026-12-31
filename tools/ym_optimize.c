@@ -6,10 +6,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "replay.h"
 #include "size_class.h"
 #include "trace_file.h"
 
-/* Command line front end for the size-class optimizer (docs/DESIGN.md 13.5). */
+/* Command line front end for the size-class optimizer (docs/DESIGN.md 13.5)
+ * and the per-class strategy suggestions (docs/DESIGN.md 13.6). */
 
 #define YM_OPTIMIZE_DEFAULT_CLASS_COUNT 53
 #define YM_OPTIMIZE_DEFAULT_SLAB_SIZE 65536
@@ -17,7 +19,8 @@
 
 static void print_usage(const char* program_name)
 {
-	fprintf(stderr, "usage: %s [--classes=K] [--slab-size=B] [--evaluate] trace...\n", program_name);
+	fprintf(stderr, "usage: %s [--classes=K] [--slab-size=B] [--evaluate] [--strategies] trace...\n",
+	        program_name);
 }
 
 static void build_power_of_two_classes(uint64_t* classes)
@@ -148,6 +151,105 @@ static int evaluate_trace(const char* trace_path, uint64_t slab_size)
 	return beats_power_of_two ? 0 : 1;
 }
 
+/* Prints the per-class strategy suggestions (docs/DESIGN.md 13.6). Every
+ * trace is loaded, sorted and prepared on its own and its statistics are
+ * summed. Lifetimes cannot be combined across traces without keeping every
+ * one of them, so the reported median_lifetime is the first trace's. */
+static int strategies_traces(char** trace_paths, int trace_count)
+{
+	ym_class_statistics_t total_statistics[YM_SIZE_CLASS_COUNT];
+	ym_class_statistics_t first_trace_statistics[YM_SIZE_CLASS_COUNT];
+	memset(&total_statistics, 0, sizeof(total_statistics));
+	memset(&first_trace_statistics, 0, sizeof(first_trace_statistics));
+	int have_first_trace = 0;
+
+	for (int trace_index = 0; trace_index < trace_count; trace_index++)
+	{
+		ym_trace_t trace = {NULL, 0};
+		if (ym_trace_load(trace_paths[trace_index], &trace) != 0)
+		{
+			fprintf(stderr, "ym_optimize: cannot load %s\n", trace_paths[trace_index]);
+			return 1;
+		}
+		ym_trace_sort_by_timestamp(&trace);
+
+		ym_replay_plan_t plan = {NULL, 0, NULL, 0, NULL, 0};
+		if (ym_replay_prepare(&trace, &plan) != 0)
+		{
+			fprintf(stderr, "ym_optimize: cannot prepare %s\n", trace_paths[trace_index]);
+			ym_trace_destroy(&trace);
+			return 1;
+		}
+
+		ym_class_statistics_t trace_statistics[YM_SIZE_CLASS_COUNT];
+		if (ym_class_statistics_compute(&plan, trace_statistics) != 0)
+		{
+			fprintf(stderr, "ym_optimize: statistics failed for %s\n", trace_paths[trace_index]);
+			ym_replay_plan_destroy(&plan);
+			ym_trace_destroy(&trace);
+			return 1;
+		}
+		ym_replay_plan_destroy(&plan);
+		ym_trace_destroy(&trace);
+
+		for (size_t class_index = 0; class_index < YM_SIZE_CLASS_COUNT; class_index++)
+		{
+			total_statistics[class_index].requests += trace_statistics[class_index].requests;
+			total_statistics[class_index].frees += trace_statistics[class_index].frees;
+			total_statistics[class_index].cross_thread_frees +=
+			    trace_statistics[class_index].cross_thread_frees;
+		}
+		if (!have_first_trace)
+		{
+			memcpy(first_trace_statistics, trace_statistics, sizeof(first_trace_statistics));
+			have_first_trace = 1;
+		}
+	}
+
+	for (size_t class_index = 0; class_index < YM_SIZE_CLASS_COUNT; class_index++)
+		total_statistics[class_index].median_lifetime =
+		    first_trace_statistics[class_index].median_lifetime;
+
+	uint64_t total_requests = 0;
+	for (size_t class_index = 0; class_index < YM_SIZE_CLASS_COUNT; class_index++)
+		total_requests += total_statistics[class_index].requests;
+
+	char suggests[YM_SIZE_CLASS_COUNT];
+	for (size_t class_index = 0; class_index < YM_SIZE_CLASS_COUNT; class_index++)
+	{
+		const ym_class_statistics_t* class_statistics = &total_statistics[class_index];
+		suggests[class_index] =
+		    ym_class_suggest_strategy(total_statistics, (unsigned) class_index, total_requests);
+		if (class_statistics->requests == 0)
+			continue;
+
+		double share = (total_requests != 0)
+		                   ? 100.0 * (double) class_statistics->requests / (double) total_requests
+		                   : 0.0;
+		double cross_thread_share = (class_statistics->frees != 0)
+		                                  ? 100.0 * (double) class_statistics->cross_thread_frees /
+		                                    (double) class_statistics->frees
+		                                  : 0.0;
+		printf("class=%zu size=%zu requests=%llu share=%.2f cross_thread=%.2f median_lifetime=%llu suggest=%c\n",
+		       class_index, ym_size_class_size((unsigned) class_index),
+		       (unsigned long long) class_statistics->requests, share, cross_thread_share,
+		       (unsigned long long) class_statistics->median_lifetime, suggests[class_index]);
+	}
+
+	printf("--strategies=");
+	int first_suggestion = 1;
+	for (size_t class_index = 0; class_index < YM_SIZE_CLASS_COUNT; class_index++)
+	{
+		if (total_statistics[class_index].requests == 0 || suggests[class_index] == 'A')
+			continue;
+		printf("%s%zu:%c", first_suggestion ? "" : ",", class_index, suggests[class_index]);
+		first_suggestion = 0;
+	}
+	printf("\n");
+
+	return 0;
+}
+
 int main(int argc, char** argv)
 {
 	if (argc < 2)
@@ -159,6 +261,7 @@ int main(int argc, char** argv)
 	size_t class_limit = YM_OPTIMIZE_DEFAULT_CLASS_COUNT;
 	uint64_t slab_size = YM_OPTIMIZE_DEFAULT_SLAB_SIZE;
 	int evaluate = 0;
+	int strategies = 0;
 	int first_trace_index = argc;
 
 	for (int argument_index = 1; argument_index < argc; argument_index++)
@@ -170,6 +273,8 @@ int main(int argc, char** argv)
 			slab_size = strtoull(argument + 12, NULL, 10);
 		else if (strcmp(argument, "--evaluate") == 0)
 			evaluate = 1;
+		else if (strcmp(argument, "--strategies") == 0)
+			strategies = 1;
 		else
 		{
 			first_trace_index = argument_index;
@@ -182,6 +287,9 @@ int main(int argc, char** argv)
 		print_usage(argv[0]);
 		return 1;
 	}
+
+	if (strategies)
+		return strategies_traces(argv + first_trace_index, argc - first_trace_index);
 
 	if (evaluate)
 	{

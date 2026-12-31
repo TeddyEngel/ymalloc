@@ -4,10 +4,12 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+#include "replay.h"
 #include "size_class.h"
 #include "trace_file.h"
 
-/* Size histogram and class optimization (docs/DESIGN.md 13.5). */
+/* Size histogram and class optimization (docs/DESIGN.md 13.5) and per-class
+ * strategy statistics (docs/DESIGN.md 13.6). */
 
 #define YM_OPTIMIZE_INITIAL_CAPACITY 256
 #define YM_OPTIMIZE_MAXIMUM_DISTINCT_SIZES 4096
@@ -372,4 +374,120 @@ size_t ym_optimize_classes(const ym_size_histogram_t* histogram, size_t class_li
 	free(best);
 	free(parent);
 	return best_class_count;
+}
+
+/* One consumer event's lifetime in its producing class, for the median. */
+typedef struct ym_class_lifetime_s
+{
+	unsigned class_index;
+	uint64_t lifetime;
+} ym_class_lifetime_t;
+
+static int compare_lifetimes(const void* left, const void* right)
+{
+	const ym_class_lifetime_t* left_lifetime = (const ym_class_lifetime_t*) left;
+	const ym_class_lifetime_t* right_lifetime = (const ym_class_lifetime_t*) right;
+	if (left_lifetime->class_index < right_lifetime->class_index)
+		return -1;
+	if (left_lifetime->class_index > right_lifetime->class_index)
+		return 1;
+	if (left_lifetime->lifetime < right_lifetime->lifetime)
+		return -1;
+	if (left_lifetime->lifetime > right_lifetime->lifetime)
+		return 1;
+	return 0;
+}
+
+int ym_class_statistics_compute(const ym_replay_plan_t* plan, ym_class_statistics_t* statistics)
+{
+	if (plan == NULL || statistics == NULL)
+		return -1;
+
+	for (size_t class_index = 0; class_index < YM_SIZE_CLASS_COUNT; class_index++)
+	{
+		statistics[class_index].requests = 0;
+		statistics[class_index].frees = 0;
+		statistics[class_index].cross_thread_frees = 0;
+		statistics[class_index].median_lifetime = 0;
+	}
+
+	if (plan->count == 0)
+		return 0;
+
+	ym_class_lifetime_t* lifetimes =
+	    (ym_class_lifetime_t*) malloc(plan->count * sizeof(*lifetimes));
+	if (lifetimes == NULL)
+		return -1;
+
+	size_t lifetime_count = 0;
+
+	for (size_t event_index = 0; event_index < plan->count; event_index++)
+	{
+		const ym_trace_record_t* record = &plan->records[event_index];
+
+		if ((record->operation == YM_TRACE_MALLOC || record->operation == YM_TRACE_CALLOC ||
+		     record->operation == YM_TRACE_ALIGNED || record->operation == YM_TRACE_REALLOC) &&
+		    record->size >= 1 && record->size <= YM_MEDIUM_SIZE_MAXIMUM)
+			statistics[ym_size_class_of((size_t) record->size)].requests++;
+
+		if ((record->operation != YM_TRACE_FREE && record->operation != YM_TRACE_REALLOC) ||
+		    plan->dependency[event_index] < 0)
+			continue;
+
+		int64_t producer_index = plan->dependency[event_index];
+		const ym_trace_record_t* producer = &plan->records[(size_t) producer_index];
+		if (producer->size < 1 || producer->size > YM_MEDIUM_SIZE_MAXIMUM)
+			continue;
+
+		unsigned class_index = ym_size_class_of((size_t) producer->size);
+		statistics[class_index].frees++;
+		if (record->thread != producer->thread)
+			statistics[class_index].cross_thread_frees++;
+
+		lifetimes[lifetime_count].class_index = class_index;
+		lifetimes[lifetime_count].lifetime =
+		    (uint64_t) (event_index - (size_t) producer_index);
+		lifetime_count++;
+	}
+
+	qsort(lifetimes, lifetime_count, sizeof(*lifetimes), compare_lifetimes);
+
+	size_t group_start = 0;
+	while (group_start < lifetime_count)
+	{
+		unsigned class_index = lifetimes[group_start].class_index;
+		size_t group_end = group_start;
+		while (group_end < lifetime_count && lifetimes[group_end].class_index == class_index)
+			group_end++;
+
+		size_t group_count = group_end - group_start;
+		if (group_count % 2 == 1)
+			statistics[class_index].median_lifetime =
+			    lifetimes[group_start + group_count / 2].lifetime;
+		else
+			statistics[class_index].median_lifetime =
+			    (lifetimes[group_start + group_count / 2 - 1].lifetime +
+			     lifetimes[group_start + group_count / 2].lifetime) / 2;
+
+		group_start = group_end;
+	}
+
+	free(lifetimes);
+	return 0;
+}
+
+char ym_class_suggest_strategy(const ym_class_statistics_t* statistics, unsigned class_index,
+                               uint64_t total_requests)
+{
+	if (statistics == NULL || class_index >= YM_SIZE_CLASS_COUNT)
+		return 'A';
+
+	const ym_class_statistics_t* class_statistics = &statistics[class_index];
+	if (class_statistics->frees > 0 &&
+	    class_statistics->cross_thread_frees * 2 > class_statistics->frees)
+		return 'C';
+	if (ym_size_class_size(class_index) > YM_SMALL_SIZE_MAXIMUM &&
+	    class_statistics->requests * 200 < total_requests)
+		return 'B';
+	return 'A';
 }
