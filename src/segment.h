@@ -44,6 +44,11 @@ typedef struct ym_segment_s
 	struct ym_segment_s* next;            /* heap's segment list, owner thread only */
 	uint32_t free_slab_count;             /* owner thread only */
 	uint64_t free_slab_mask;              /* bit i set = slab i unused; bit 0 always clear; owner thread only */
+	/* Large regions only (12.2). They sit before slabs[] so that every field
+	 * a large region uses stays inside its first page on 4 KiB-page systems,
+	 * where the whole struct is larger than a page. */
+	size_t large_region_size;             /* bytes reserved */
+	size_t large_requested_size;          /* bytes the caller asked for */
 	ym_slab_t slabs[YM_SLABS_PER_SEGMENT];/* slabs[0] is unused padding so the index math stays simple */
 } ym_segment_t;
 
@@ -65,6 +70,8 @@ _Static_assert(sizeof(ym_slab_t) <= 128, "slab metadata must stay below 128 byte
 #define YM_STRATEGY_A 0
 #define YM_STRATEGY_B 1
 #define YM_STRATEGY_C 2
+/* Strategy byte of a large region's slabs[0] (section 12.3). */
+#define YM_KIND_LARGE 3
 
 /* No locks below: a segment belongs to one heap, and only the owning heap's
  * thread creates, destroys, and takes or returns slabs of its segments. */

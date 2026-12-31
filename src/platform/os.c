@@ -9,6 +9,7 @@
 #include <stdatomic.h>
 #include <stdint.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 /* Any thread may write the same value here, so a benign race is acceptable;
@@ -73,4 +74,13 @@ void ym_os_release(void* address, size_t size)
 		return;
 
 	munmap(address, size);
+}
+
+uint64_t ym_os_now_nanoseconds(void)
+{
+	struct timespec timestamp;
+	if (clock_gettime(CLOCK_MONOTONIC, &timestamp) != 0)
+		return 0;
+
+	return (uint64_t)timestamp.tv_sec * 1000000000ULL + (uint64_t)timestamp.tv_nsec;
 }

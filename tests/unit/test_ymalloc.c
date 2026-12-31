@@ -149,13 +149,29 @@ void test_Free_MediumBlockThenMalloc_ReusesSpan(void)
 	ym_free(second);
 }
 
-void test_Malloc_AboveMediumMaximum_ReturnsNull(void)
+void test_Malloc_AboveMediumMaximum_ReturnsLargeRegion(void)
 {
-	// Act
-	void* pointer = ym_malloc(YM_MEDIUM_SIZE_MAXIMUM + 1);
+	const size_t sizes[] = {
+		YM_MEDIUM_SIZE_MAXIMUM + 1,
+		5 * 1024 * 1024,
+		64 * 1024 * 1024
+	};
 
-	// Assert
-	TEST_ASSERT_NULL(pointer);
+	for (unsigned index = 0; index < sizeof(sizes) / sizeof(sizes[0]); index++)
+	{
+		// Act
+		void* pointer = ym_malloc(sizes[index]);
+
+		// Assert
+		TEST_ASSERT_NOT_NULL(pointer);
+		TEST_ASSERT_EQUAL_INT_MESSAGE(0, (int)((uintptr_t)pointer % 16),
+			"large region pointer is 16-byte aligned");
+		((char*)pointer)[0] = 0x11;
+		((char*)pointer)[sizes[index] - 1] = 0x22;
+		ym_slab_t* slab = ym_slab_of(ym_segment_of(pointer), pointer);
+		TEST_ASSERT_EQUAL_INT(YM_KIND_LARGE, slab->strategy);
+		ym_free(pointer);
+	}
 }
 
 void test_Free_Null_DoesNothing(void)
@@ -871,7 +887,7 @@ void run_ymalloc_tests(void)
 	RUN_TEST(test_Malloc_MediumSizes_ReturnWritableSixteenByteAlignedMemory);
 	RUN_TEST(test_Malloc_ManyMediumBlocks_AreDistinctAndDoNotOverlap);
 	RUN_TEST(test_Free_MediumBlockThenMalloc_ReusesSpan);
-	RUN_TEST(test_Malloc_AboveMediumMaximum_ReturnsNull);
+	RUN_TEST(test_Malloc_AboveMediumMaximum_ReturnsLargeRegion);
 	RUN_TEST(test_Free_Null_DoesNothing);
 	RUN_TEST(test_MallocFree_SameSize_ReusesBlock);
 	RUN_TEST(test_Malloc_ManyObjects_AllDistinctAndNonOverlapping);
