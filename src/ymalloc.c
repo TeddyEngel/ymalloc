@@ -13,7 +13,7 @@
  * or falls into the malloc slow path (section 5.3). */
 static YM_NOINLINE void* malloc_generic(ym_heap_t* heap, size_t size)
 {
-	if (size > YM_SMALL_SIZE_MAXIMUM)
+	if (size > YM_MEDIUM_SIZE_MAXIMUM)
 		return NULL;
 	if (heap == &ym_empty_heap)
 	{
