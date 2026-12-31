@@ -347,3 +347,54 @@ void ym_lock_release(ym_lock_t* lock);
 ## 11. Testing hooks
 
 To make internal state testable without exposing it in the public header, `src/ym_internal.h` declares internal functions, and unit tests include it. Tests for concurrent code live in `tests/stress/` as standalone programs that exit non-zero on failure and print one `OK` line on success.
+
+## 12. Session 2: medium spans, large objects, the full malloc API
+
+### 12.1 Medium classes and spans
+
+Medium classes continue the small table at four classes per power of two, from 10240 up to `YM_MEDIUM_SIZE_MAXIMUM` = 262144 (256 KiB): 10240, 12288, 14336, 16384, 20480, ..., 229376, 262144. That is 24 more classes, so `YM_SMALL_CLASS_COUNT` becomes `YM_SIZE_CLASS_COUNT` = 57 and `YM_CLASS_LIMIT` grows by 24. `ym_size_class_of_large` covers every size above 1024 up to the medium maximum with the same formula.
+
+A span is a run of `span_slabs` consecutive slabs in one segment that holds objects of one class. Every class gets `span_slabs = clamp(ceil(8 * class_size / YM_SLAB_SIZE), 1, 32)`: at least 8 objects per span, at most 32 slabs (2 MiB). Small classes up to 8192 keep `span_slabs = 1`, so session 1 behaviour is unchanged. The value lives in the class descriptor (`span_slabs`) and `ym_slab_initialize` computes `reserved = span_slabs * YM_SLAB_SIZE / object_size`.
+
+Metadata: the first slab of a span (the head) holds the real metadata. Every other slab of the span stores `head_offset` = its distance in slabs from the head (a new `uint8_t` field in `ym_slab_t`; 0 for heads and single slabs). Pointer to slab becomes:
+
+```c
+ym_slab_t* slab = &segment->slabs[index];
+slab -= slab->head_offset;
+```
+
+That is one extra load from the same cache line and one subtraction on the free path, with no branch.
+
+Segments hand out runs: `ym_segment_take_span(segment, count)` finds the lowest run of `count` set bits in `free_slab_mask`, clears them, zeroes the head metadata, writes `head_offset` into the followers, and returns the head. `ym_segment_return_span(head)` sets the bits again and clears the followers' `head_offset`. `ym_segment_take_slab` becomes `take_span(segment, 1)`. `heap_segment_with_free_slab` becomes "segment with a free run of `count`", which also needs `largest_free_run` or a scan; a scan of 64 bits is cheap enough.
+
+### 12.2 Large objects
+
+Sizes above `YM_MEDIUM_SIZE_MAXIMUM` go to the large path. A large allocation is its own region reserved with `ym_os_reserve_aligned(round_up(size + page, page), YM_SEGMENT_SIZE)`. The first page holds a `ym_segment_t` header whose `slabs[0]` describes the region:
+
+- `slabs[0].strategy = YM_KIND_LARGE` (a new value 3 for the strategy byte),
+- `slabs[0].owner = NULL` (no heap ever equals NULL, so `ym_free`'s owner test fails and the call reaches `ym_heap_free_remote`, which dispatches on the strategy byte),
+- the region size and the requested size in two new `size_t` fields of the segment header (`large_region_size`, `large_requested_size`).
+
+The user pointer is `region + page_size`, so `ym_segment_of(pointer)` is the region start and `ym_slab_of` gives `slabs[0]` (index 0, `head_offset` 0). The fast paths do not change.
+
+A process-wide large cache keeps up to 16 freed regions (at most 64 MiB in total) in a lock-protected array, searched first-fit by region size within 25 %. Regions older than 1 s (`ym_os_now()` monotonic clock) or beyond the limits are released at the next large free. Session 4 adds `madvise` for cached regions.
+
+### 12.3 Strategy byte values
+
+`YM_STRATEGY_A = 0`, `YM_STRATEGY_B = 1`, `YM_STRATEGY_C = 2`, `YM_KIND_LARGE = 3`. `ym_heap_free_remote` switches on all four.
+
+### 12.4 calloc, realloc, usable size, aligned allocation
+
+- `ym_calloc(count, size)`: overflow check with `__builtin_mul_overflow`, then `ym_malloc` and `memset`. Fresh large regions come zeroed from the OS and skip the memset; cached ones do not.
+- `ym_usable_size(pointer)`: class size for slabs, `large_region_size - page_size` for large regions, 0 for NULL.
+- `ym_realloc(pointer, size)`: a NULL pointer behaves like `ym_malloc(size)`; size 0 frees the block and returns `ym_malloc(0)`, matching Apple's behaviour of returning a minimum-size block. If the new size fits in the current usable size and is at least half of it, return the same pointer. Otherwise allocate, copy `min(old usable, new size)`, free. Large to large growth tries the large cache first, then copies.
+- `ym_posix_memalign`, `ym_aligned_alloc`, `ym_memalign`, `ym_valloc`: alignment must be a power of two and a multiple of `sizeof(void*)` (posix_memalign returns `EINVAL` otherwise). For alignment up to 16 use `ym_malloc`. Otherwise pick the smallest class whose size is at least `max(size, alignment)` and is a multiple of `alignment`: spans start on 64 KiB boundaries and objects sit at multiples of the class size, so every object of such a class is aligned. Power-of-two classes exist up to 256 KiB, so this always works for alignment up to 256 KiB. Larger alignments, or sizes above the medium maximum, use the large path with the region reserved at `max(YM_SEGMENT_SIZE, alignment)` alignment and the user pointer at `region + max(page, alignment)`; the header still sits at the region start, so `ym_segment_of` only works when `alignment < YM_SEGMENT_SIZE`; larger alignments are rejected with `ENOMEM` (documented limitation).
+
+### 12.5 Strategies B and C
+
+Both use a per-heap pseudo-slab per class, a `ym_slab_t` embedded in the heap (an array `pseudo[YM_CLASS_LIMIT]` would cost too much; use a small table of 16 pseudo-slabs allocated on first use and indexed through `queues[class].pseudo`). The pseudo-slab's `free` list is what the fast path pops. Its `owner` is NULL so frees always take the remote path, which dispatches on the strategy byte of the real slab the block came from.
+
+- B: real slabs belong to a shared per-class pool protected by a `ym_lock_t`; their `owner` is `&ym_shared_owner` (a static dummy heap). Refill takes up to `batch` blocks from the shared slabs under the lock into the pseudo-slab. Free pushes the block onto the pseudo-slab's `local_free`; when it holds `batch` blocks, they go back under the lock (`ym_slab_push_local` on the real slab of each block, which is fine under the lock because the shared owner is the lock).
+- C: the pseudo-slab's `free` is the loaded magazine and `local_free` the previous magazine, both counted. Full magazines go to a per-class depot (lock-protected stack of chains with counts); empty ones are just counters. Refill swaps in a full magazine from the depot, else takes blocks from real slabs owned by `&ym_depot_owner` under the depot lock.
+
+Session 2 implements B and C behind the strategy byte, selectable per class with `ym_class_set_strategy(class_index, strategy)` before any allocation of that class (tests and the optimizer use it). Session 3 decides the defaults.
