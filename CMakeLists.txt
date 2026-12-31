@@ -109,6 +109,9 @@ ym_add_stress_test(stress_lock)
 ym_add_stress_test(stress_thread_slot)
 ym_add_stress_test(stress_thread_slot_not_ready)
 ym_add_stress_test(stress_slab_remote)
+ym_add_stress_test(stress_malloc_threads)
+ym_add_stress_test(stress_malloc_producer_consumer)
+ym_add_stress_test(stress_malloc_thread_churn)
 ym_add_stress_test(stress_thread_slot_initialize_race)
 
 add_executable(ym_bench
