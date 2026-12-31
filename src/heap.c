@@ -374,6 +374,12 @@ static void heap_thread_exit(void* value)
  * active list (section 6.3). Owner thread only. */
 void ym_heap_drain_notified(ym_heap_t* heap)
 {
+	/* relaxed peek: skips the exchange when nothing is pending. A notification
+	 * that lands right after the peek is picked up by the next slow path, same
+	 * as if it had landed after the exchange. */
+	if (ym_atomic_load_relaxed(&heap->notified_slabs) == NULL)
+		return;
+
 	/* acquire: pairs with the release CAS in heap_notify_owner */
 	ym_slab_t* slab = ym_atomic_exchange_acquire(&heap->notified_slabs, NULL);
 	while (slab != NULL)
