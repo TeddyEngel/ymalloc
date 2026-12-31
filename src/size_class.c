@@ -3,13 +3,15 @@
 #include <assert.h>
 #include <stdint.h>
 
-const uint32_t ym_size_class_sizes[YM_SMALL_CLASS_COUNT] =
+const uint32_t ym_size_class_sizes[YM_SIZE_CLASS_COUNT] =
 {
 	     8,    16,    32,    48,    64,    80,    96,   112,
 	   128,   160,   192,   224,   256,   320,   384,   448,
 	   512,   640,   768,   896,  1024,  1280,  1536,  1792,
 	  2048,  2560,  3072,  3584,  4096,  5120,  6144,  7168,
-	  8192,
+	  8192, 10240, 12288, 14336, 16384, 20480, 24576, 28672,
+	 32768, 40960, 49152, 57344, 65536, 81920, 98304, 114688,
+	131072, 163840, 196608, 229376, 262144,
 };
 
 /* Direct lookup for sizes up to YM_DIRECT_SIZE_MAXIMUM (1024 bytes).
@@ -52,7 +54,7 @@ const uint8_t ym_direct_last_index[YM_SMALL_CLASS_COUNT] =
 unsigned ym_size_class_of_large(size_t size)
 {
 	assert(size > YM_DIRECT_SIZE_MAXIMUM);
-	assert(size <= YM_SMALL_SIZE_MAXIMUM);
+	assert(size <= YM_MEDIUM_SIZE_MAXIMUM);
 
 	/* Four classes per power of two: the classes in (2^b, 2^(b+1)] are
 	 * 2^b * {1.25, 1.5, 1.75, 2}. Subtracting one puts the highest set
@@ -65,6 +67,7 @@ unsigned ym_size_class_of_large(size_t size)
 	/* Class 21 is 1280 = 1024 * 1.25 and every power of two above 1024
 	 * owns four classes, so the base index moves by four per bit.
 	 * size > 1024 guarantees highest_bit >= 10 and quarter < 4, and
-	 * size <= 8192 keeps the result at or below class 32. */
+	 * size <= YM_MEDIUM_SIZE_MAXIMUM keeps the result at or below class
+	 * YM_SIZE_CLASS_COUNT - 1. */
 	return 21 + (highest_bit - 10) * 4 + quarter;
 }
