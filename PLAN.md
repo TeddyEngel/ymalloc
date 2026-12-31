@@ -148,6 +148,7 @@ Rules:
 - The strategy of each class is a constant in the generated `ym_size_classes.h`, next to the class sizes. Session 3's optimizer chooses it from trace statistics (section 5).
 - Runtime switching based on per-class counters is a possible later step, only if the static version shows real gains.
 - A strategy that never wins a benchmark row is deleted.
+- Outcome (session 3): B and C were built in session 2 and both lost. On the replays they were suggested for, B made the webserver trace 25 to 37 % slower with twice the peak RSS, and C made the producer/consumer trace 4.5x slower with about twice the RSS. Their batches go through one lock per strategy pool, while A's batched remote frees already give the magazine benefit without a lock. Both were deleted; the strategy byte stays for large regions and any future strategy.
 - Each strategy passes the full stress and TSan suite alone and mixed with the others, including a dedicated test that frees objects of a C class from a thread that owns slabs of an A class.
 
 ## 3. Drop-in replacement (session 4)

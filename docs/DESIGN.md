@@ -391,7 +391,9 @@ A process-wide large cache keeps up to 16 freed regions (at most 1 GiB in total)
 - `ym_realloc(pointer, size)`: a NULL pointer behaves like `ym_malloc(size)`; size 0 frees the block and returns `ym_malloc(0)`, matching Apple's behaviour of returning a minimum-size block. If the new size fits in the current usable size and is at least half of it, return the same pointer. Otherwise allocate, copy `min(old usable, new size)`, free. Large to large growth tries the large cache first, then copies.
 - `ym_posix_memalign`, `ym_aligned_alloc`, `ym_memalign`, `ym_valloc`: alignment must be a power of two and a multiple of `sizeof(void*)` (posix_memalign returns `EINVAL` otherwise). For alignment up to 16 use `ym_malloc`. Otherwise pick the smallest class whose size is at least `max(size, alignment)` and is a multiple of `alignment`: spans start on 64 KiB boundaries and objects sit at multiples of the class size, so every object of such a class is aligned. Power-of-two classes exist up to 256 KiB, so this always works for alignment up to 256 KiB. Larger alignments, or sizes above the medium maximum, use the large path with the region reserved at `max(YM_SEGMENT_SIZE, alignment)` alignment and the user pointer at `region + max(page, alignment)`; the header still sits at the region start, so `ym_segment_of` only works when `alignment < YM_SEGMENT_SIZE`; larger alignments are rejected with `ENOMEM` (documented limitation). The header records the distance to the user pointer in `large_user_offset` (the page size for plain large allocations), usable size is `large_region_size - large_user_offset`, and the slab metadata entry that covers the user pointer (`slabs[offset >> YM_SLAB_SHIFT]`) carries `YM_KIND_LARGE` so `ym_free` dispatches correctly. Aligned large requests never come from the large cache.
 
-### 12.5 Strategies B and C
+### 12.5 Strategies B and C (deleted in session 3)
+
+This section describes what session 2 built. Session 3's replays showed both strategies losing to A on the workloads they target (PLAN 2.9), so the code was removed; the text stays as a record of the design.
 
 Session 2 implements B and C behind the strategy byte, selectable per size class with `ym_class_set_strategy(class_index, strategy)` before any allocation of that class (tests and the optimizer use it; session 3 decides the defaults). Only size classes (index below `YM_SIZE_CLASS_COUNT`) can use B or C; caches stay on A, so every B or C block links through offset 0. At most `YM_PSEUDO_SLAB_LIMIT` (16) classes may use B or C at once; `ym_class_set_strategy` returns -1 beyond that.
 
@@ -513,7 +515,7 @@ The format lives in `src/trace_format.h`, shared by the recorder and the tools.
 
   `waste(i, j) = sum over m in (i, j] of count[m] * (s[j] - s[m])  +  tail(s[j]) * slabs(i, j)`
 
-  with `tail(c) = slab_size mod c` and `slabs(i, j) = ceil(sum count[m] * c / slab_size)`. Prefix sums of `count` and `count * s` make `waste` O(1), so the DP is O(K * N^2). The largest observed size is always a class.
+  with `span(c) = slab_size * clamp(ceil(32 * c / slab_size), 1, 32)` (the heap's span rule, 12.1), `tail(c) = span(c) mod c` and `slabs(i, j) = ceil(sum count[m] * c / span(c))`. Prefix sums of `count` and `count * s` make `waste` O(1), so the DP is O(K * N^2). The largest observed size is always a class.
 - Output: a header with `YM_GENERATED_CLASS_COUNT` and the class sizes, plus a comment with the total waste. The build does not consume it yet; using DP classes at runtime needs a generic size lookup and is a tuning item.
 - `--evaluate` prints, for each trace, the total waste (same formula) for power-of-two classes, the default ymalloc table and the DP classes with the same class count. Session 3 succeeds when DP beats power-of-two on every synthetic trace.
 
@@ -526,3 +528,5 @@ The format lives in `src/trace_format.h`, shared by the recorder and the tools.
 - Everything else gets A.
 
 The suggestion is then checked by replaying the trace with and without `--strategies`; a strategy is kept for a class only if the replay is faster. A strategy that never wins any benchmark row or replay is deleted (PLAN 2.9).
+
+Result: on the webserver trace (B suggested for 16 large classes) and the producer/consumer trace (C suggested for 16 classes) both strategies were slower than A and used about twice the peak RSS, so B and C were deleted. `ym_optimize --statistics` keeps printing the per-class statistics.

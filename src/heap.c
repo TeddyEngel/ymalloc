@@ -16,7 +16,6 @@
 #include "platform/thread.h"
 #include "segment.h"
 #include "size_class.h"
-#include "strategy.h"
 #if YM_TRACE
 #include "trace.h"
 #endif
@@ -45,9 +44,6 @@ ym_heap_t ym_empty_heap;
 /* Heaps whose threads exited (section 7). Protected by pool_lock. */
 static ym_lock_t pool_lock = YM_LOCK_INITIALIZER;
 static ym_heap_t* pool_head;
-/* Guards the strategy bytes of the size-class descriptors while
- * ym_class_set_strategy counts the non-A classes (section 12.5). */
-static ym_lock_t strategy_lock = YM_LOCK_INITIALIZER;
 /* Number of heaps ym_heap_create handed out; tests only. */
 static _Atomic size_t heap_created_count;
 static void heap_thread_exit(void* value);
@@ -98,39 +94,6 @@ static void library_initialize_body(void)
 void ym_heap_library_initialize(void)
 {
 	pthread_once(&library_initialize_once, library_initialize_body);
-}
-
-/* Sets the slow-path strategy of one size class (docs/DESIGN.md section
- * 12.5). Must run before any allocation of the class. Returns 0, or -1 for
- * an out-of-range class, an unknown strategy, or a change that would push
- * the number of non-A classes past YM_PSEUDO_SLAB_LIMIT. */
-int ym_class_set_strategy(unsigned class_index, uint8_t strategy)
-{
-	if (class_index >= YM_SIZE_CLASS_COUNT)
-		return -1;
-	if (strategy != YM_STRATEGY_A && strategy != YM_STRATEGY_B && strategy != YM_STRATEGY_C)
-		return -1;
-
-	ym_lock_acquire(&strategy_lock);
-
-	if (strategy != YM_STRATEGY_A && ym_class_descriptors[class_index].strategy == YM_STRATEGY_A)
-	{
-		uint32_t non_a_count = 0;
-		for (unsigned index = 0; index < YM_SIZE_CLASS_COUNT; index++)
-		{
-			if (ym_class_descriptors[index].strategy != YM_STRATEGY_A)
-				non_a_count++;
-		}
-		if (non_a_count >= YM_PSEUDO_SLAB_LIMIT)
-		{
-			ym_lock_release(&strategy_lock);
-			return -1;
-		}
-	}
-
-	ym_class_descriptors[class_index].strategy = strategy;
-	ym_lock_release(&strategy_lock);
-	return 0;
 }
 
 /* Reserves zeroed page-aligned memory for a new heap and points every
@@ -447,20 +410,9 @@ static void heap_thread_exit(void* value)
 
 	for (unsigned class_index = 0; class_index < YM_CLASS_LIMIT; class_index++)
 	{
-		if (heap->queues[class_index].pseudo != NULL)
-		{
-			/* B and C classes hand their blocks back to the pool instead
-			 * of walking the lists (section 12.5.3). */
-			ym_strategy_release_class(heap, class_index);
-			continue;
-		}
 		heap_exit_walk_list(heap, &heap->queues[class_index].active);
 		heap_exit_walk_list(heap, &heap->queues[class_index].full);
 	}
-
-	/* The heap may go back to the pool and be bound by another thread; the
-	 * next binder rebinds pseudo-slabs from entry 0 (section 12.5.2). */
-	heap->pseudo_count = 0;
 
 	/* pthread_setspecific may allocate on some platforms; the heap must
 	 * never be both in the pool and in this thread's slot. */
@@ -509,9 +461,6 @@ YM_COLD YM_NOINLINE void* ym_heap_allocate_slow(ym_heap_t* heap, unsigned class_
 
 	ym_heap_flush_remote(heap);
 	ym_heap_drain_notified(heap);
-
-	if (ym_class_descriptors[class_index].strategy != YM_STRATEGY_A)
-		return ym_strategy_allocate_slow(heap, class_index);
 
 	const ym_class_descriptor_t* descriptor = &ym_class_descriptors[class_index];
 	ym_class_queue_t* queue = &heap->queues[class_index];
@@ -671,16 +620,6 @@ void ym_heap_free_remote(ym_heap_t* heap, ym_slab_t* slab, void* pointer)
 			heap_remote_batch_flush(heap, batch);
 		return;
 	}
-	case YM_STRATEGY_B:
-		/* Pool block: hand it to the freeing thread's strategy path
-		 * (section 12.5.3). */
-		ym_strategy_free(heap, slab, pointer);
-		return;
-	case YM_STRATEGY_C:
-		/* Pool block: hand it to the freeing thread's strategy path
-		 * (section 12.5.4). */
-		ym_strategy_free(heap, slab, pointer);
-		return;
 	case YM_KIND_LARGE:
 		/* Large regions have no heap (owner is NULL), so ym_free's owner
 		 * test fails and the call lands here; release the whole region. */
