@@ -153,10 +153,10 @@ void ym_heap_drain_notified(ym_heap_t* heap);
 void ym_heap_unfull_if_free(ym_heap_t* heap, ym_slab_t* slab);
 
 /* Malloc slow path for strategy A: collect, refill, watch, new slab (section 5.3). */
-void* ym_heap_allocate_slow(ym_heap_t* heap, unsigned class_index);
+YM_COLD YM_NOINLINE void* ym_heap_allocate_slow(ym_heap_t* heap, unsigned class_index);
 
 /* Owner free slow path: unwatch full slabs and retire empty ones (section 5.4). */
-void ym_heap_free_local_slow(ym_heap_t* heap, ym_slab_t* slab);
+YM_COLD YM_NOINLINE void ym_heap_free_local_slow(ym_heap_t* heap, ym_slab_t* slab);
 
 /* Remote free entry point; pushes the block and notifies the owner (section 6.1). */
 void ym_heap_free_remote(ym_heap_t* heap, ym_slab_t* slab, void* pointer);

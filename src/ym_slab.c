@@ -88,21 +88,6 @@ uint32_t ym_slab_carve(ym_slab_t* slab, ym_constructor_t constructor, size_t con
 	return carved;
 }
 
-/* Owner free path: pushes the block onto local_free and decrements used. The
- * block is linked through link_offset so constructed state before the link
- * survives. Owner thread only. */
-void ym_slab_push_local(ym_slab_t* slab, void* object)
-{
-	assert(slab != NULL);
-	assert(object != NULL);
-	assert(slab->used > 0);
-
-	ym_block_t* block = (ym_block_t*)object;
-	ym_block_set_next(slab, block, slab->local_free);
-	slab->local_free = block;
-	slab->used--;
-}
-
 /* DESIGN 6.4 step 3, owner only: when the free list is empty, move the whole
  * local_free chain onto it in O(1). When free is already non-empty, leave
  * local_free alone. Returns 1 when free is non-empty afterwards. */

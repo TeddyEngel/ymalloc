@@ -61,9 +61,20 @@ YM_INLINE void* ym_slab_pop(ym_slab_t* slab)
 	return block;
 }
 
-/* Owner free: pushes onto local_free (honours link_offset), decrements used.
- * Owner thread only. */
-void ym_slab_push_local(ym_slab_t* slab, void* object);
+/* Owner free path: pushes the block onto local_free and decrements used. The
+ * block is linked through link_offset so constructed state before the link
+ * survives. Owner thread only. */
+YM_INLINE void ym_slab_push_local(ym_slab_t* slab, void* object)
+{
+	assert(slab != NULL);
+	assert(object != NULL);
+	assert(slab->used > 0);
+
+	ym_block_t* block = (ym_block_t*)object;
+	ym_block_set_next(slab, block, slab->local_free);
+	slab->local_free = block;
+	slab->used--;
+}
 
 /* DESIGN 6.4 step 3 only: if free == NULL, move local_free to free. Returns 1
  * if free is non-empty afterwards. Owner thread only. */

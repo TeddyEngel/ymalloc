@@ -110,25 +110,32 @@ void ym_cache_destroy(ym_cache_t* cache)
 	ym_lock_release(&cache_lock);
 }
 
+static YM_COLD YM_NOINLINE void* cache_alloc_bind_slow(ym_cache_t* cache);
+
+/* Binds a heap for the calling thread, then allocates. Cold: runs once per thread. */
+static YM_COLD YM_NOINLINE void* cache_alloc_bind_slow(ym_cache_t* cache)
+{
+	ym_heap_t* heap = ym_heap_bind();
+	if (heap == NULL)
+		return NULL;
+	return ym_cache_alloc(cache);
+}
+
 YM_HOT void* ym_cache_alloc(ym_cache_t* cache)
 {
-	if (cache == NULL)
+	if (YM_UNLIKELY(cache == NULL))
 		return NULL;
 
 	ym_heap_t* heap = ym_heap_thread();
 	if (YM_UNLIKELY(heap == &ym_empty_heap))
-	{
-		heap = ym_heap_bind();
-		if (heap == NULL)
-			return NULL;
-	}
+		return cache_alloc_bind_slow(cache);
 
 	unsigned class_index = cache->class_index;
 	ym_slab_t* slab = heap->queues[class_index].active;
-	if (slab != NULL)
+	if (YM_LIKELY(slab != NULL))
 	{
 		void* object = ym_slab_pop(slab);
-		if (object != NULL)
+		if (YM_LIKELY(object != NULL))
 			return object;
 	}
 	return ym_heap_allocate_slow(heap, class_index);

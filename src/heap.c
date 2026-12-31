@@ -399,7 +399,7 @@ void ym_heap_drain_notified(ym_heap_t* heap)
 /* Malloc slow path for strategy A (section 5.3): collect and refill the
  * active list, watch slabs that stay full, else take a new slab. Owner
  * thread only. */
-void* ym_heap_allocate_slow(ym_heap_t* heap, unsigned class_index)
+YM_COLD YM_NOINLINE void* ym_heap_allocate_slow(ym_heap_t* heap, unsigned class_index)
 {
 	assert(heap != NULL);
 	assert(heap != &ym_empty_heap);
@@ -445,7 +445,7 @@ void* ym_heap_allocate_slow(ym_heap_t* heap, unsigned class_index)
 /* Owner free slow path (section 5.4): unwatch full slabs that got a local
  * free back, and retire slabs that are empty and safe to retire. Owner
  * thread only. */
-void ym_heap_free_local_slow(ym_heap_t* heap, ym_slab_t* slab)
+YM_COLD YM_NOINLINE void ym_heap_free_local_slow(ym_heap_t* heap, ym_slab_t* slab)
 {
 	assert(heap != NULL);
 	assert(slab != NULL);
