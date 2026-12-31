@@ -2,12 +2,15 @@
 
 #include "ymalloc.h"
 
+#include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "heap.h"
+#include "large.h"
+#include "platform/os.h"
 #include "segment.h"
 #include "size_class.h"
 
@@ -880,6 +883,409 @@ void test_RemoteFree_ThreadExitWithPendingBatch_FlushesOnExit(void)
 	TEST_ASSERT_TRUE(result.bits_after_exit != 0);
 }
 
+void test_UsableSize_Null_ReturnsZero(void)
+{
+	// Act
+	size_t usable = ym_usable_size(NULL);
+
+	// Assert
+	TEST_ASSERT_EQUAL_UINT64(0, (uint64_t)usable);
+}
+
+void test_UsableSize_SmallAndMediumSizes_ReturnsClassSize(void)
+{
+	static const size_t sizes[] = { 1, 8, 9, 100, 1024, 1025, 8192, 8193, 100000, 262144 };
+
+	for (unsigned index = 0; index < sizeof(sizes) / sizeof(sizes[0]); index++)
+	{
+		// Act
+		void* pointer = ym_malloc(sizes[index]);
+		TEST_ASSERT_NOT_NULL(pointer);
+		size_t usable = ym_usable_size(pointer);
+		size_t class_size = ym_size_class_size(ym_size_class_of(sizes[index]));
+
+		// Assert: the usable size is exactly the class size and covers the request
+		TEST_ASSERT_EQUAL_UINT64_MESSAGE((uint64_t)class_size, (uint64_t)usable,
+			"usable size equals the class size");
+		TEST_ASSERT_TRUE_MESSAGE(usable >= sizes[index], "usable size covers the request");
+		ym_free(pointer);
+	}
+}
+
+void test_UsableSize_LargeSize_IsAtLeastRequestedAndPageRounded(void)
+{
+	const size_t size = 1000001;
+
+	// Act
+	void* pointer = ym_malloc(size);
+	TEST_ASSERT_NOT_NULL(pointer);
+	size_t usable = ym_usable_size(pointer);
+	size_t page_size = ym_os_page_size();
+
+	// Assert: at least the request, and the payload ends on a page boundary
+	TEST_ASSERT_TRUE(usable >= size);
+	TEST_ASSERT_EQUAL_UINT64(0, (uint64_t)((usable + page_size) % page_size));
+	ym_free(pointer);
+}
+
+void test_Calloc_SmallBlockReused_IsZeroed(void)
+{
+	// Arrange: a dirty 100-byte block goes back to the slab
+	void* pointer = ym_malloc(100);
+	TEST_ASSERT_NOT_NULL(pointer);
+	memset(pointer, 0xFF, 100);
+	ym_free(pointer);
+
+	// Act: the same class serves the calloc
+	void* zeroed = ym_calloc(10, 10);
+
+	// Assert
+	TEST_ASSERT_NOT_NULL(zeroed);
+	unsigned char* bytes = zeroed;
+	int nonzero_count = 0;
+	for (size_t index = 0; index < 100; index++)
+		if (bytes[index] != 0)
+			nonzero_count++;
+	TEST_ASSERT_EQUAL_INT_MESSAGE(0, nonzero_count, "nonzero bytes");
+	ym_free(zeroed);
+}
+
+void test_Calloc_MediumBlockReused_IsZeroed(void)
+{
+	// Arrange: a dirty 50000-byte block goes back to the slab
+	void* pointer = ym_malloc(50000);
+	TEST_ASSERT_NOT_NULL(pointer);
+	memset(pointer, 0xFF, 50000);
+	ym_free(pointer);
+
+	// Act
+	void* zeroed = ym_calloc(5, 10000);
+
+	// Assert
+	TEST_ASSERT_NOT_NULL(zeroed);
+	unsigned char* bytes = zeroed;
+	int nonzero_count = 0;
+	for (size_t index = 0; index < 50000; index++)
+		if (bytes[index] != 0)
+			nonzero_count++;
+	TEST_ASSERT_EQUAL_INT_MESSAGE(0, nonzero_count, "nonzero bytes");
+	ym_free(zeroed);
+}
+
+void test_Calloc_LargeRegionFromCache_IsZeroed(void)
+{
+	const size_t size = 2 * 1024 * 1024;
+
+	// Arrange: start from an empty cache, dirty a 2 MiB region, free it
+	ym_large_cache_flush();
+	void* pointer = ym_malloc(size);
+	TEST_ASSERT_NOT_NULL(pointer);
+	memset(pointer, 0xFF, size);
+	ym_free(pointer);
+
+	// Act: the calloc must reuse the cached region
+	void* zeroed = ym_calloc(1, size);
+
+	// Assert
+	TEST_ASSERT_EQUAL_PTR_MESSAGE(pointer, zeroed, "region reused from the large cache");
+	unsigned char* bytes = zeroed;
+	int nonzero_count = 0;
+	for (size_t index = 0; index < size; index++)
+		if (bytes[index] != 0)
+			nonzero_count++;
+	TEST_ASSERT_EQUAL_INT_MESSAGE(0, nonzero_count, "nonzero bytes");
+	ym_free(zeroed);
+}
+
+void test_Calloc_Overflow_ReturnsNullAndSetsEnomem(void)
+{
+	// Arrange
+	errno = 0;
+
+	// Act
+	void* pointer = ym_calloc(SIZE_MAX / 2 + 1, 4);
+
+	// Assert
+	TEST_ASSERT_NULL(pointer);
+	TEST_ASSERT_EQUAL_INT_MESSAGE(ENOMEM, errno, "errno");
+}
+
+void test_Calloc_ZeroCount_ReturnsFreeablePointer(void)
+{
+	// Act
+	void* pointer = ym_calloc(0, 16);
+
+	// Assert
+	TEST_ASSERT_NOT_NULL(pointer);
+	ym_free(pointer);
+}
+
+void test_Malloc_ImpossibleSize_ReturnsNullAndSetsEnomem(void)
+{
+	// Arrange
+	errno = 0;
+
+	// Act
+	void* pointer = ym_malloc(SIZE_MAX);
+
+	// Assert
+	TEST_ASSERT_NULL(pointer);
+	TEST_ASSERT_EQUAL_INT_MESSAGE(ENOMEM, errno, "errno");
+}
+
+typedef struct
+{
+	void* pointer;
+} ym_realloc_thread_result_t;
+
+static void* allocate_two_hundred_bytes_thread(void* argument)
+{
+	ym_realloc_thread_result_t* result = argument;
+	result->pointer = ym_malloc(200);
+	return NULL;
+}
+
+void test_Realloc_NullPointer_BehavesLikeMalloc(void)
+{
+	// Act
+	void* pointer = ym_realloc(NULL, 100);
+
+	// Assert
+	TEST_ASSERT_NOT_NULL(pointer);
+	memset(pointer, 0xAB, 100);
+	ym_free(pointer);
+}
+
+void test_Realloc_ZeroSize_FreesAndReturnsMinimumBlock(void)
+{
+	// Arrange
+	void* pointer = ym_malloc(100);
+	TEST_ASSERT_NOT_NULL(pointer);
+
+	// Act
+	void* resized = ym_realloc(pointer, 0);
+
+	// Assert
+	TEST_ASSERT_NOT_NULL(resized);
+	ym_free(resized);
+}
+
+void test_Realloc_ShrinkWithinHalfOfUsable_ReturnsSamePointer(void)
+{
+	// Arrange
+	void* pointer = ym_malloc(1000);
+	TEST_ASSERT_NOT_NULL(pointer);
+	TEST_ASSERT_EQUAL_UINT32_MESSAGE(1024, (uint32_t)ym_usable_size(pointer), "usable size");
+
+	// Act
+	void* resized = ym_realloc(pointer, 600);
+
+	// Assert
+	TEST_ASSERT_EQUAL_PTR_MESSAGE(pointer, resized, "same pointer kept");
+	ym_free(resized);
+}
+
+void test_Realloc_ShrinkBelowHalf_MovesAndKeepsPrefix(void)
+{
+	// Arrange
+	void* pointer = ym_malloc(1000);
+	TEST_ASSERT_NOT_NULL(pointer);
+	for (size_t index = 0; index < 1000; index++)
+		((unsigned char*)pointer)[index] = (unsigned char)(index & 0xFF);
+
+	// Act
+	void* resized = ym_realloc(pointer, 100);
+
+	// Assert
+	TEST_ASSERT_NOT_NULL(resized);
+	TEST_ASSERT_NOT_EQUAL_MESSAGE(pointer, resized, "block moved");
+	for (size_t index = 0; index < 100; index++)
+		TEST_ASSERT_EQUAL_INT_MESSAGE((int)(index & 0xFF), ((unsigned char*)resized)[index], "prefix intact");
+	ym_free(resized);
+}
+
+void test_Realloc_GrowAcrossSmallMediumAndLarge_PreservesContents(void)
+{
+	// Arrange
+	const size_t sizes[] = {50, 5000, 70000, 300000, 3 * 1024 * 1024};
+	const size_t size_count = sizeof(sizes) / sizeof(sizes[0]);
+	void* pointer = ym_malloc(sizes[0]);
+	TEST_ASSERT_NOT_NULL(pointer);
+	for (size_t index = 0; index < sizes[0]; index++)
+		((unsigned char*)pointer)[index] = (unsigned char)(index & 0xFF);
+
+	for (size_t step = 1; step < size_count; step++)
+	{
+		// Act
+		pointer = ym_realloc(pointer, sizes[step]);
+		TEST_ASSERT_NOT_NULL(pointer);
+
+		// Assert: everything written before the grow survives it
+		for (size_t index = 0; index < sizes[step - 1]; index++)
+			TEST_ASSERT_EQUAL_INT_MESSAGE((int)(index & 0xFF), ((unsigned char*)pointer)[index],
+				"previous contents preserved");
+
+		// Write a pattern over the whole block; the next grow must keep it
+		for (size_t index = 0; index < sizes[step]; index++)
+			((unsigned char*)pointer)[index] = (unsigned char)(index & 0xFF);
+	}
+	ym_free(pointer);
+}
+
+void test_Realloc_ImpossibleSize_ReturnsNullAndKeepsOriginal(void)
+{
+	// Arrange
+	void* pointer = ym_malloc(64);
+	TEST_ASSERT_NOT_NULL(pointer);
+	for (size_t index = 0; index < 64; index++)
+		((unsigned char*)pointer)[index] = (unsigned char)(index ^ 0x5A);
+	errno = 0;
+
+	// Act
+	void* resized = ym_realloc(pointer, SIZE_MAX - 10);
+
+	// Assert
+	TEST_ASSERT_NULL(resized);
+	TEST_ASSERT_EQUAL_INT_MESSAGE(ENOMEM, errno, "errno");
+	for (size_t index = 0; index < 64; index++)
+		TEST_ASSERT_EQUAL_INT_MESSAGE((int)(index ^ 0x5A), ((unsigned char*)pointer)[index],
+			"original block untouched");
+	ym_free(pointer);
+}
+
+void test_Realloc_PointerFromOtherThread_Works(void)
+{
+	// Arrange
+	ym_realloc_thread_result_t result;
+	memset(&result, 0, sizeof(result));
+	pthread_t worker;
+	pthread_create(&worker, NULL, allocate_two_hundred_bytes_thread, &result);
+	pthread_join(worker, NULL);
+	TEST_ASSERT_NOT_NULL(result.pointer);
+	for (size_t index = 0; index < 200; index++)
+		((unsigned char*)result.pointer)[index] = (unsigned char)(index & 0xFF);
+
+	// Act
+	void* resized = ym_realloc(result.pointer, 20000);
+
+	// Assert
+	TEST_ASSERT_NOT_NULL(resized);
+	for (size_t index = 0; index < 200; index++)
+		TEST_ASSERT_EQUAL_INT_MESSAGE((int)(index & 0xFF), ((unsigned char*)resized)[index],
+			"content preserved");
+	ym_free(resized);
+}
+
+void test_PosixMemalign_InvalidAlignment_ReturnsEinval(void)
+{
+	// Arrange: a sentinel proves *result stays untouched on failure
+	void* pointer = (void*)(uintptr_t)0x1234;
+	const size_t invalid_alignments[] = { 3, 24, 4 };
+	const size_t alignment_count = sizeof(invalid_alignments) / sizeof(invalid_alignments[0]);
+
+	for (size_t index = 0; index < alignment_count; index++)
+	{
+		// Act
+		int result = ym_posix_memalign(&pointer, invalid_alignments[index], 100);
+
+		// Assert
+		TEST_ASSERT_EQUAL_INT_MESSAGE(EINVAL, result, "alignment");
+		TEST_ASSERT_EQUAL_PTR_MESSAGE((void*)(uintptr_t)0x1234, pointer, "result untouched");
+	}
+}
+
+void test_PosixMemalign_EveryPowerOfTwoUpToOneMebibyte_ReturnsAlignedWritableBlock(void)
+{
+	static const size_t sizes[] = { 1, 100, 5000, 70000, 300000 };
+	const size_t size_count = sizeof(sizes) / sizeof(sizes[0]);
+
+	for (size_t alignment = 8; alignment <= 1024 * 1024; alignment *= 2)
+	{
+		for (size_t index = 0; index < size_count; index++)
+		{
+			size_t size = sizes[index];
+
+			// Act
+			void* pointer = NULL;
+			int result = ym_posix_memalign(&pointer, alignment, size);
+
+			// Assert
+			TEST_ASSERT_EQUAL_INT_MESSAGE(0, result, "alignment");
+			TEST_ASSERT_NOT_NULL_MESSAGE(pointer, "alignment");
+			TEST_ASSERT_EQUAL_UINT64_MESSAGE(0, (uintptr_t)pointer % alignment, "alignment");
+			TEST_ASSERT_TRUE_MESSAGE(ym_usable_size(pointer) >= size, "usable size");
+			memset(pointer, 0x5A, size);
+			unsigned char* bytes = pointer;
+			TEST_ASSERT_EQUAL_UINT8_MESSAGE(0x5A, bytes[size - 1], "last byte");
+			ym_free(pointer);
+		}
+	}
+
+	/* The large-path allocations above fill the process-wide large cache;
+	 * empty it so later tests in this suite start from a clean cache. */
+	ym_large_cache_flush();
+}
+
+void test_PosixMemalign_SegmentSizedAlignment_ReturnsEnomem(void)
+{
+	// Arrange
+	void* pointer = NULL;
+
+	// Act
+	int result = ym_posix_memalign(&pointer, YM_SEGMENT_SIZE, 100);
+
+	// Assert: documented limitation, alignment at or above the segment size
+	TEST_ASSERT_EQUAL_INT(ENOMEM, result);
+	TEST_ASSERT_NULL(pointer);
+}
+
+void test_AlignedAlloc_NotPowerOfTwo_ReturnsNullWithEinval(void)
+{
+	const size_t invalid_alignments[] = { 3, 24, 0 };
+	const size_t alignment_count = sizeof(invalid_alignments) / sizeof(invalid_alignments[0]);
+
+	for (size_t index = 0; index < alignment_count; index++)
+	{
+		// Arrange
+		errno = 0;
+
+		// Act
+		void* pointer = ym_aligned_alloc(invalid_alignments[index], 100);
+
+		// Assert
+		TEST_ASSERT_NULL_MESSAGE(pointer, "alignment");
+		TEST_ASSERT_EQUAL_INT_MESSAGE(EINVAL, errno, "alignment");
+	}
+}
+
+void test_Memalign_SmallAlignment_IsRaisedAndAligned(void)
+{
+	// Act
+	void* pointer = ym_memalign(2, 10);
+
+	// Assert: alignment 2 is raised to sizeof(void*), so the block is 8-aligned
+	TEST_ASSERT_NOT_NULL(pointer);
+	TEST_ASSERT_EQUAL_UINT64(0, (uintptr_t)pointer & 7);
+	memset(pointer, 0x5A, 10);
+	ym_free(pointer);
+}
+
+void test_Valloc_Size_IsPageAligned(void)
+{
+	// Arrange
+	const size_t page_size = ym_os_page_size();
+
+	// Act
+	void* pointer = ym_valloc(12345);
+
+	// Assert
+	TEST_ASSERT_NOT_NULL(pointer);
+	TEST_ASSERT_EQUAL_UINT64(0, (uintptr_t)pointer % page_size);
+	TEST_ASSERT_TRUE(ym_usable_size(pointer) >= 12345);
+	memset(pointer, 0x5A, 12345);
+	ym_free(pointer);
+}
+
 void run_ymalloc_tests(void)
 {
 	RUN_TEST(test_Malloc_EverySmallSize_ReturnsWritableAlignedMemory);
@@ -900,4 +1306,26 @@ void run_ymalloc_tests(void)
 	RUN_TEST(test_RemoteFree_ReachingBatchLimit_FlushesAutomatically);
 	RUN_TEST(test_RemoteFree_TwoSlabsSameEntry_EvictionFlushesFirst);
 	RUN_TEST(test_RemoteFree_ThreadExitWithPendingBatch_FlushesOnExit);
+	RUN_TEST(test_UsableSize_Null_ReturnsZero);
+	RUN_TEST(test_UsableSize_SmallAndMediumSizes_ReturnsClassSize);
+	RUN_TEST(test_UsableSize_LargeSize_IsAtLeastRequestedAndPageRounded);
+	RUN_TEST(test_Calloc_SmallBlockReused_IsZeroed);
+	RUN_TEST(test_Calloc_MediumBlockReused_IsZeroed);
+	RUN_TEST(test_Calloc_LargeRegionFromCache_IsZeroed);
+	RUN_TEST(test_Calloc_Overflow_ReturnsNullAndSetsEnomem);
+	RUN_TEST(test_Calloc_ZeroCount_ReturnsFreeablePointer);
+	RUN_TEST(test_Malloc_ImpossibleSize_ReturnsNullAndSetsEnomem);
+	RUN_TEST(test_Realloc_NullPointer_BehavesLikeMalloc);
+	RUN_TEST(test_Realloc_ZeroSize_FreesAndReturnsMinimumBlock);
+	RUN_TEST(test_Realloc_ShrinkWithinHalfOfUsable_ReturnsSamePointer);
+	RUN_TEST(test_Realloc_ShrinkBelowHalf_MovesAndKeepsPrefix);
+	RUN_TEST(test_Realloc_GrowAcrossSmallMediumAndLarge_PreservesContents);
+	RUN_TEST(test_Realloc_ImpossibleSize_ReturnsNullAndKeepsOriginal);
+	RUN_TEST(test_Realloc_PointerFromOtherThread_Works);
+	RUN_TEST(test_PosixMemalign_InvalidAlignment_ReturnsEinval);
+	RUN_TEST(test_PosixMemalign_EveryPowerOfTwoUpToOneMebibyte_ReturnsAlignedWritableBlock);
+	RUN_TEST(test_PosixMemalign_SegmentSizedAlignment_ReturnsEnomem);
+	RUN_TEST(test_AlignedAlloc_NotPowerOfTwo_ReturnsNullWithEinval);
+	RUN_TEST(test_Memalign_SmallAlignment_IsRaisedAndAligned);
+	RUN_TEST(test_Valloc_Size_IsPageAligned);
 }

@@ -24,6 +24,19 @@
  * refuses memory. */
 void* ym_large_allocate(size_t size);
 
+/* Same as ym_large_allocate, but the returned memory is zeroed: freshly
+ * reserved regions already are, cached ones get a memset. Used by
+ * ym_calloc (docs/DESIGN.md 12.4). */
+void* ym_large_allocate_zeroed(size_t size);
+
+/* Like ym_large_allocate, but the user pointer is aligned to alignment: the
+ * region is reserved from the OS (never from the large cache) aligned to
+ * YM_SEGMENT_SIZE and the user pointer sits at region + max(page_size,
+ * alignment). The header records the offset in large_user_offset so
+ * ym_large_usable_size and ym_free keep working. Returns NULL on overflow or
+ * when the OS refuses memory. */
+void* ym_large_allocate_aligned(size_t size, size_t alignment);
+
 /* Puts a large region returned by ym_large_allocate into the process-wide
  * cache, or releases it to the OS when the cache is full, expired, or the
  * region is too big to keep. */

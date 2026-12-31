@@ -13,6 +13,50 @@ void* ym_malloc(size_t size);
 /* Frees a pointer returned by ym_malloc. NULL is ignored. */
 void ym_free(void* pointer);
 
+/* Bytes the caller may use at pointer (docs/DESIGN.md 12.4): the size class
+ * size for heap blocks, large_region_size - page_size for large regions, and
+ * 0 for NULL. */
+size_t ym_usable_size(const void* pointer);
+
+/* Allocates count * size bytes, zeroed (docs/DESIGN.md 12.4). Returns NULL
+ * and sets errno to ENOMEM when the product overflows size_t or the OS
+ * refuses memory. */
+void* ym_calloc(size_t count, size_t size);
+
+/* Reallocates pointer to size bytes (docs/DESIGN.md 12.4). A NULL pointer
+ * behaves like ym_malloc(size); size 0 frees the block and returns
+ * ym_malloc(0). When size fits the current usable size and is at least half
+ * of it, the same pointer is returned. Otherwise the contents up to
+ * min(usable, size) are copied into a new block. Returns NULL and sets errno
+ * to ENOMEM when the size is impossible or the OS refuses memory; the
+ * original block is left untouched. */
+void* ym_realloc(void* pointer, size_t size);
+
+/* Aligned allocation (docs/DESIGN.md 12.4). alignment must be a power of
+ * two; alignments at or above the segment size (4 MiB) are rejected because
+ * the region header must stay inside the segment-aligned region. Allocation
+ * failures set errno to ENOMEM and return NULL (or ENOMEM from
+ * ym_posix_memalign); the fast paths are unaffected. */
+
+/* Allocates size bytes aligned to alignment. Returns 0 and sets *result on
+ * success. Returns EINVAL and leaves *result untouched when alignment is not
+ * a power of two or not a multiple of sizeof(void*); returns ENOMEM when the
+ * allocation fails. */
+int ym_posix_memalign(void** result, size_t alignment, size_t size);
+
+/* Allocates size bytes aligned to alignment, which must be a power of two;
+ * otherwise returns NULL and sets errno to EINVAL. Returns NULL and sets errno
+ * to ENOMEM when the allocation fails. */
+void* ym_aligned_alloc(size_t alignment, size_t size);
+
+/* Like ym_aligned_alloc, but alignments below sizeof(void*) are raised to
+ * sizeof(void*). */
+void* ym_memalign(size_t alignment, size_t size);
+
+/* ym_memalign(ym_os_page_size(), size): allocates size bytes on a page
+ * boundary. */
+void* ym_valloc(size_t size);
+
 /* Flushes the calling thread's remote free cache. */
 void ym_thread_flush(void);
 

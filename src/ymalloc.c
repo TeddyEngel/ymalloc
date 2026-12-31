@@ -1,9 +1,12 @@
 #include "ymalloc.h"
 
 #include <assert.h>
+#include <errno.h>
+#include <string.h>
 
 #include "heap.h"
 #include "large.h"
+#include "platform/os.h"
 #include "segment.h"
 #include "size_class.h"
 #include "ym_common.h"
@@ -15,12 +18,23 @@
 static YM_NOINLINE void* malloc_generic(ym_heap_t* heap, size_t size)
 {
 	if (size > YM_MEDIUM_SIZE_MAXIMUM)
-		return ym_large_allocate(size);
+	{
+		void* region = ym_large_allocate(size);
+		if (region == NULL)
+		{
+			errno = ENOMEM;
+			return NULL;
+		}
+		return region;
+	}
 	if (heap == &ym_empty_heap)
 	{
 		heap = ym_heap_bind();
 		if (heap == NULL)
+		{
+			errno = ENOMEM;
 			return NULL;
+		}
 	}
 	unsigned class_index = ym_size_class_of(size);
 	if (size > YM_DIRECT_SIZE_MAXIMUM)
@@ -29,7 +43,10 @@ static YM_NOINLINE void* malloc_generic(ym_heap_t* heap, size_t size)
 		if (slab != NULL && slab->free != NULL)
 			return ym_slab_pop(slab);
 	}
-	return ym_heap_allocate_slow(heap, class_index);
+	void* block = ym_heap_allocate_slow(heap, class_index);
+	if (block == NULL)
+		errno = ENOMEM;
+	return block;
 }
 
 YM_HOT void* ym_malloc(size_t size)
@@ -71,9 +88,146 @@ YM_HOT void ym_free(void* pointer)
 	ym_heap_free_remote(heap, slab, pointer);
 }
 
+size_t ym_usable_size(const void* pointer)
+{
+	if (pointer == NULL)
+		return 0;
+	ym_segment_t* segment = ym_segment_of(pointer);
+	ym_slab_t* slab = ym_slab_of(segment, pointer);
+	if (slab->strategy == YM_KIND_LARGE)
+		return ym_large_usable_size(segment);
+	return slab->object_size;
+}
+
+void* ym_calloc(size_t count, size_t size)
+{
+	size_t total;
+	if (__builtin_mul_overflow(count, size, &total))
+	{
+		errno = ENOMEM;
+		return NULL;
+	}
+	if (total > YM_MEDIUM_SIZE_MAXIMUM)
+		return ym_large_allocate_zeroed(total);
+	void* pointer = ym_malloc(total);
+	if (pointer != NULL)
+		memset(pointer, 0, total);
+	return pointer;
+}
+
 void ym_thread_flush(void)
 {
 	ym_heap_t* heap = ym_heap_thread();
 	if (heap != &ym_empty_heap)
 		ym_heap_flush_remote(heap);
+}
+void* ym_realloc(void* pointer, size_t size)
+{
+	if (pointer == NULL)
+		return ym_malloc(size);
+	if (size == 0)
+	{
+		ym_free(pointer);
+		return ym_malloc(0);
+	}
+	size_t usable = ym_usable_size(pointer);
+	if (size <= usable && size >= usable / 2)
+		return pointer;
+	void* new_pointer = ym_malloc(size);
+	if (new_pointer == NULL)
+	{
+		errno = ENOMEM;
+		return NULL;
+	}
+	memcpy(new_pointer, pointer, (usable < size) ? usable : size);
+	ym_free(pointer);
+	return new_pointer;
+}
+
+/* True when alignment is a power of two; 0 is not. */
+static int alignment_is_power_of_two(size_t alignment)
+{
+	return alignment != 0 && (alignment & (alignment - 1)) == 0;
+}
+
+/* Shared body of the four aligned entry points (docs/DESIGN.md 12.4). The
+ * caller has validated alignment; size may be 0. Returns NULL when the
+ * alignment is at or above the segment size or the OS refuses memory. */
+static YM_NOINLINE void* aligned_allocate(size_t alignment, size_t size)
+{
+	size_t minimum = (size > alignment) ? size : alignment;
+
+	if (alignment <= 16)
+	{
+		/* Every block is 8-byte aligned and every class of 16 bytes or more
+		 * is a multiple of 16, so allocating max(size, alignment) bytes gives
+		 * an alignment of at most 16; class 8 alone is only 8-aligned. */
+		return ym_malloc(minimum);
+	}
+
+	if (alignment <= 65536 && minimum <= YM_MEDIUM_SIZE_MAXIMUM)
+	{
+		/* Spans start on 64 KiB boundaries and objects sit at multiples of
+		 * the class size, so the first class whose size is a multiple of
+		 * alignment aligns every object of that class. */
+		unsigned class_index = ym_size_class_of(minimum);
+		for (; class_index < YM_SIZE_CLASS_COUNT; class_index++)
+		{
+			size_t class_size = ym_size_class_size(class_index);
+			if (class_size % alignment == 0)
+				return ym_malloc(class_size);
+		}
+		/* Unreachable: 262144 is a multiple of every power-of-two alignment
+		 * up to 64 KiB, so the walk always ends by the last class. */
+	}
+
+	if (alignment >= YM_SEGMENT_SIZE)
+		return NULL;
+	return ym_large_allocate_aligned(size, alignment);
+}
+
+int ym_posix_memalign(void** result, size_t alignment, size_t size)
+{
+	if (result == NULL)
+		return EINVAL;
+	if (!alignment_is_power_of_two(alignment) || alignment % sizeof(void*) != 0)
+		return EINVAL;
+	void* pointer = aligned_allocate(alignment, size);
+	if (pointer == NULL)
+		return ENOMEM;
+	*result = pointer;
+	return 0;
+}
+
+void* ym_aligned_alloc(size_t alignment, size_t size)
+{
+	if (!alignment_is_power_of_two(alignment))
+	{
+		errno = EINVAL;
+		return NULL;
+	}
+	void* pointer = aligned_allocate(alignment, size);
+	if (pointer == NULL)
+		errno = ENOMEM;
+	return pointer;
+}
+
+void* ym_memalign(size_t alignment, size_t size)
+{
+	if (alignment < sizeof(void*))
+		alignment = sizeof(void*);
+	if (!alignment_is_power_of_two(alignment))
+	{
+		errno = EINVAL;
+		return NULL;
+	}
+	void* pointer = aligned_allocate(alignment, size);
+	if (pointer == NULL)
+		errno = ENOMEM;
+	return pointer;
+}
+
+void* ym_valloc(size_t size)
+{
+	return ym_memalign(ym_os_page_size(), size);
 }

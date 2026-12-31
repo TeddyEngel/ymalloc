@@ -1,6 +1,7 @@
 #include "large.h"
 
 #include <stdint.h>
+#include <string.h>
 
 #include "platform/atomic.h"
 #include "platform/lock.h"
@@ -81,7 +82,10 @@ static void large_release_list_add(large_release_list_t* list, ym_segment_t* reg
 	list->count++;
 }
 
-void* ym_large_allocate(size_t size)
+/* Shared body of ym_large_allocate and ym_large_allocate_zeroed. When the
+ * region comes from the large cache, *from_cache is set to a nonzero value;
+ * freshly reserved regions are zeroed by the OS and leave it zero. */
+static void* large_allocate(size_t size, int* from_cache)
 {
 	size_t page_size = ym_os_page_size();
 
@@ -103,9 +107,14 @@ void* ym_large_allocate(size_t size)
 		for (int i = cache_index; i + 1 < (int)large_cache_entry_count; i++)
 			large_cache_entries[i] = large_cache_entries[i + 1];
 		large_cache_entry_count--;
-		/* The reused region is not zeroed; only the requested size changes. */
+		/* The reused region is not zeroed; only the requested size changes.
+		 * A cached region may come from an aligned allocation, so the user
+		 * offset goes back to the plain large layout: region + page_size. */
 		region->large_requested_size = size;
+		region->large_user_offset = page_size;
 		ym_lock_release(&large_cache_lock);
+		if (from_cache != NULL)
+			*from_cache = 1;
 		return (char*)region + page_size;
 	}
 	ym_lock_release(&large_cache_lock);
@@ -121,13 +130,77 @@ void* ym_large_allocate(size_t size)
 	header->free_slab_count = 0;
 	header->large_region_size = region_size;
 	header->large_requested_size = size;
+	header->large_user_offset = page_size;
 	header->slabs[0].strategy = YM_KIND_LARGE;
 	header->slabs[0].span_slabs = 1;
 	/* release: pairs with the relaxed owner load in ym_free(), so a thread
 	 * that sees the pointer sees a fully published header (DESIGN 12.2). */
 	ym_atomic_store_release(&header->slabs[0].owner, NULL);
 
+	if (from_cache != NULL)
+		*from_cache = 0;
 	return (char*)region + page_size;
+}
+
+void* ym_large_allocate_aligned(size_t size, size_t alignment)
+{
+	size_t page_size = ym_os_page_size();
+	size_t offset = (alignment > page_size) ? alignment : page_size;
+
+	/* Reject size + offset overflow and the round-up overflow before
+	 * touching the OS. */
+	if (size > SIZE_MAX - offset)
+		return NULL;
+	size_t with_offset = size + offset;
+	if (with_offset > SIZE_MAX - (page_size - 1))
+		return NULL;
+	size_t region_size = ((with_offset + page_size - 1) / page_size) * page_size;
+
+	/* Aligned requests never come from the large cache: the cache only
+	 * guarantees YM_SEGMENT_SIZE alignment, which is exactly what the fresh
+	 * reservation gives, and keeping aligned regions out of the cache keeps
+	 * their header layout from leaking into plain reuse. */
+	void* region = ym_os_reserve_aligned(region_size, YM_SEGMENT_SIZE);
+	if (region == NULL)
+		return NULL;
+
+	ym_segment_t* header = region;
+	header->heap = NULL;
+	header->next = NULL;
+	header->free_slab_mask = 0;
+	header->free_slab_count = 0;
+	header->large_region_size = region_size;
+	header->large_requested_size = size;
+	header->large_user_offset = offset;
+	header->slabs[0].strategy = YM_KIND_LARGE;
+	header->slabs[0].span_slabs = 1;
+	/* The slab holding the user pointer must carry the large strategy byte:
+	 * ym_free and ym_usable_size dispatch on the strategy of the slab that
+	 * contains the pointer, which is not slab 0 when offset is above the
+	 * slab size. */
+	ym_slab_t* user_slab = &header->slabs[offset >> YM_SLAB_SHIFT];
+	user_slab->strategy = YM_KIND_LARGE;
+	user_slab->span_slabs = 1;
+	/* release: pairs with the relaxed owner load in ym_free(), so a thread
+	 * that sees the pointer sees a fully published header (DESIGN 12.2). */
+	ym_atomic_store_release(&header->slabs[0].owner, NULL);
+	ym_atomic_store_release(&user_slab->owner, NULL);
+
+	return (char*)region + offset;
+}
+
+void* ym_large_allocate(size_t size)
+{
+	return large_allocate(size, NULL);
+}
+
+void* ym_large_allocate_zeroed(size_t size)
+{
+	int from_cache = 0;
+	void* pointer = large_allocate(size, &from_cache);
+	if (pointer != NULL && from_cache != 0)
+		memset(pointer, 0, size);
+	return pointer;
 }
 
 void ym_large_free(ym_segment_t* region)
@@ -197,7 +270,7 @@ void ym_large_free(ym_segment_t* region)
 
 size_t ym_large_usable_size(const ym_segment_t* region)
 {
-	return region->large_region_size - ym_os_page_size();
+	return region->large_region_size - region->large_user_offset;
 }
 
 unsigned ym_large_cache_count(void)
