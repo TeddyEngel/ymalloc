@@ -52,9 +52,10 @@ void ym_slab_initialize(ym_slab_t* slab, ym_segment_t* segment, struct ym_heap_s
 }
 
 /* Carves fresh blocks from the bump region into slab->free, one OS page of
- * memory at a time, so untouched pages never fault in early. Blocks are
- * linked in increasing address order with the first carved block as the head.
- * Returns the number of blocks carved, 0 when the slab is fully carved. */
+ * memory at a time (but at least YM_CARVE_MINIMUM_BLOCKS blocks), so untouched
+ * pages never fault in early. Blocks are linked in increasing address order
+ * with the first carved block as the head. Returns the number of blocks
+ * carved, 0 when the slab is fully carved. */
 uint32_t ym_slab_carve(ym_slab_t* slab, ym_constructor_t constructor, size_t constructor_size)
 {
 	assert(slab != NULL);
@@ -67,8 +68,11 @@ uint32_t ym_slab_carve(ym_slab_t* slab, ym_constructor_t constructor, size_t con
 
 	size_t page_size = ym_os_page_size();
 	size_t blocks_per_page = page_size / slab->object_size;
-	if (blocks_per_page == 0)
-		blocks_per_page = 1; /* object bigger than a page: still touch one page */
+	/* Raise the per-page count to the minimum so big classes (few blocks per
+	 * page, or objects bigger than a page) do not hit the slow path every one
+	 * or two allocations. */
+	if (blocks_per_page < YM_CARVE_MINIMUM_BLOCKS)
+		blocks_per_page = YM_CARVE_MINIMUM_BLOCKS;
 
 	uint32_t carved = (remaining < (uint32_t)blocks_per_page) ? remaining : (uint32_t)blocks_per_page;
 

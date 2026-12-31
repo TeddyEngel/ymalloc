@@ -38,10 +38,15 @@ YM_INLINE void ym_block_set_next(const ym_slab_t* slab, ym_block_t* block, ym_bl
 	*(ym_block_t**)((char*)block + slab->link_offset) = next;
 }
 
+/* At least this many blocks per carve, so big classes (8192 B on 16 KiB
+ * pages would otherwise carve 1-2 blocks) do not take the slow path every
+ * one or two allocations. */
+#define YM_CARVE_MINIMUM_BLOCKS 8
+
 /* Carves fresh blocks from the bump region into slab->free (which must be
- * NULL). Carves min(reserved - capacity, maximum(1, page_size / object_size))
- * blocks, where page_size = ym_os_page_size(), so memory is touched one OS
- * page at a time. Blocks are linked in increasing address order (first carved
+ * NULL). Carves min(reserved - capacity, maximum(YM_CARVE_MINIMUM_BLOCKS,
+ * page_size / object_size)) blocks, where page_size = ym_os_page_size(), so
+ * memory is touched one OS page at a time (or the minimum when that is less). Blocks are linked in increasing address order (first carved
  * = head). If constructor != NULL it is called on each carved block with
  * constructor_size. Returns the number carved (0 if the slab is fully
  * carved). Owner thread only. */

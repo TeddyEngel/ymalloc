@@ -141,15 +141,31 @@ void test_Malloc_ManyMediumBlocks_AreDistinctAndDoNotOverlap(void)
 
 void test_Free_MediumBlockThenMalloc_ReusesSpan(void)
 {
-	// Act
+	// Arrange
 	void* first = ym_malloc(200000);
 	TEST_ASSERT_NOT_NULL(first);
+
+	/* The carve leaves surplus blocks on the free list; pop them all so the
+	 * allocation after the free has to collect the freed block. */
+	ym_slab_t* slab = ym_slab_of(ym_segment_of(first), first);
+	void* drained[YM_CARVE_MINIMUM_BLOCKS];
+	uint32_t drained_count = 0;
+	while (slab->free != NULL)
+	{
+		drained[drained_count] = ym_malloc(200000);
+		TEST_ASSERT_NOT_NULL(drained[drained_count]);
+		drained_count++;
+	}
+
+	// Act
 	ym_free(first);
 	void* second = ym_malloc(200000);
 
 	// Assert
 	TEST_ASSERT_EQUAL_PTR(first, second);
 	ym_free(second);
+	for (uint32_t index = 0; index < drained_count; index++)
+		ym_free(drained[index]);
 }
 
 void test_Malloc_AboveMediumMaximum_ReturnsLargeRegion(void)
@@ -199,6 +215,19 @@ void test_MallocFree_SameSize_ReusesBlock(void)
 	void* second = ym_malloc(8192);
 	TEST_ASSERT_NOT_NULL(second);
 	TEST_ASSERT_TRUE(first != second);
+
+	/* The carve leaves surplus blocks on the free list; pop them all so the
+	 * allocation after the free has to collect the freed block. */
+	ym_slab_t* slab = ym_slab_of(ym_segment_of(first), first);
+	void* drained[YM_CARVE_MINIMUM_BLOCKS];
+	uint32_t drained_count = 0;
+	while (slab->free != NULL)
+	{
+		drained[drained_count] = ym_malloc(8192);
+		TEST_ASSERT_NOT_NULL(drained[drained_count]);
+		drained_count++;
+	}
+
 	ym_free(second);
 	void* third = ym_malloc(8192);
 
@@ -207,6 +236,8 @@ void test_MallocFree_SameSize_ReusesBlock(void)
 
 	ym_free(first);
 	ym_free(third);
+	for (uint32_t index = 0; index < drained_count; index++)
+		ym_free(drained[index]);
 }
 
 void test_Malloc_ManyObjects_AllDistinctAndNonOverlapping(void)
@@ -309,7 +340,7 @@ typedef struct ym_remote_free_result_s
 
 typedef struct ym_notify_result_s
 {
-	void* pointers[10];
+	void* pointers[16];
 	void* target;
 	void* reused;
 } ym_notify_result_t;
@@ -418,8 +449,10 @@ static void* remote_full_slab_owner_thread(void* argument)
 {
 	ym_notify_result_t* result = argument;
 
-	// Allocate ten 8192-byte objects; the first slab is full after eight
-	for (int index = 0; index < 10; index++)
+	/* Allocate sixteen 8192-byte objects; both slabs are full after eight
+	 * each, so the second slab's free list is empty and the next allocation
+	 * has to collect the remotely freed block. */
+	for (int index = 0; index < 16; index++)
 	{
 		result->pointers[index] = ym_malloc(8192);
 		if (result->pointers[index] == NULL)
@@ -436,7 +469,7 @@ static void* remote_full_slab_owner_thread(void* argument)
 	result->reused = ym_malloc(8192);
 
 	// Free everything so the heap returns to the pool empty
-	for (int index = 1; index < 10; index++)
+	for (int index = 1; index < 16; index++)
 		ym_free(result->pointers[index]);
 	ym_free(result->reused);
 	return NULL;
