@@ -15,7 +15,7 @@
 #include "bench_random.h"
 #include "bench_statistics.h"
 #include "bench_timing.h"
-#include "slab_cache.h"
+#include "ymalloc.h"
 
 /* Rows 1 to 3 of the benchmark matrix in PLAN.md section 7. Rows 4 to 12
  * come with later sessions. */
@@ -25,7 +25,6 @@
 #define YM_BENCH_RANDOM_SIZE_MAXIMUM 1024
 #define YM_BENCH_RANDOM_SIZES_SEED 42
 #define YM_BENCH_SHUFFLE_ORDER_SEED 43
-#define YM_BENCH_SLAB_CACHE_ALIGN 8
 
 /* Row 3 keeps objects of random sizes 8 to 1024 live; the live-byte cap
  * uses the largest possible object size, not the 516 B mean. */
@@ -60,7 +59,7 @@ typedef struct ym_bench_run_context_s
 	size_t operations;
 	const size_t* random_sizes; /* row 3 only */
 	const size_t* shuffled_indices; /* row 3 only */
-	slab_cache_t* slab_cache; /* row 2 slab_cache column only */
+	ym_cache_t* ym_cache; /* row 2 ym_cache column only */
 } ym_bench_run_context_t;
 
 /* One competitor for a (benchmark, size) group: the CSV allocator column
@@ -82,16 +81,16 @@ static void ym_bench_touch_pointer(void* pointer, size_t index)
 
 static void* ym_bench_context_allocate(const ym_bench_run_context_t* context)
 {
-	if (context->slab_cache != NULL)
-		return slab_cache_alloc(context->slab_cache);
+	if (context->ym_cache != NULL)
+		return ym_cache_alloc(context->ym_cache);
 	return context->allocator->allocate(context->size);
 }
 
 static void ym_bench_context_release(const ym_bench_run_context_t* context, void* pointer)
 {
-	if (context->slab_cache != NULL)
+	if (context->ym_cache != NULL)
 	{
-		slab_cache_free(context->slab_cache, pointer);
+		ym_cache_free(context->ym_cache, pointer);
 		return;
 	}
 	context->allocator->release(pointer);
@@ -473,7 +472,7 @@ int main(int argument_count, char** arguments)
 	}
 
 	/* Row 2: fixed-size cache vs the system allocator, same sizes. One
-	 * participant per selected allocator plus the slab_cache column, which
+	 * participant per selected allocator plus the ym_cache column, which
 	 * only runs for --allocator=all. */
 	for (size_t size_index = 0; size_index < YM_BENCH_ARRAY_COUNT(row_two_sizes); size_index++)
 	{
@@ -506,15 +505,13 @@ int main(int argument_count, char** arguments)
 			participant_count++;
 		}
 
-		slab_cache_t* cache = NULL;
+		ym_cache_t* cache = NULL;
 		if (select_all_allocators)
 		{
-			long page_size = sysconf(_SC_PAGESIZE);
-			cache = slab_cache_create("ym_bench", (size_t)page_size,
-				size, YM_BENCH_SLAB_CACHE_ALIGN, NULL, NULL);
+			cache = ym_cache_create("ym_cache", size, 8, NULL, NULL);
 			if (cache == NULL)
 			{
-				fprintf(stderr, "ym_bench: slab_cache_create failed for size %zu\n", size);
+				fprintf(stderr, "ym_bench: ym_cache_create failed for size %zu\n", size);
 				return 1;
 			}
 
@@ -522,7 +519,7 @@ int main(int argument_count, char** arguments)
 			{
 				NULL, pointers, size, operations, NULL, NULL, cache
 			};
-			participants[participant_count].name = "slab_cache";
+			participants[participant_count].name = "ym_cache";
 			participants[participant_count].context = context;
 			participant_count++;
 		}
@@ -531,7 +528,7 @@ int main(int argument_count, char** arguments)
 			ym_bench_fixed_alloc_free_repetition, options.repetitions, operations, 0);
 
 		if (cache != NULL)
-			slab_cache_destroy(cache);
+			ym_cache_destroy(cache);
 		free(participants);
 		free(pointers);
 	}

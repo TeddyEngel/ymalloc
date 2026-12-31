@@ -45,8 +45,7 @@ endif()
 find_package(Threads REQUIRED)
 
 set(YM_SOURCES
-  src/slab_cache.c
-  src/slab.c
+  src/cache.c
   src/size_class.c
   src/segment.c
   src/ym_slab.c
@@ -75,8 +74,7 @@ target_link_libraries(ymalloc_bench PUBLIC ymalloc_core)
 
 add_executable(test_all
   tests/unit/test_all.c
-  tests/unit/test_slab.c
-  tests/unit/test_slab_cache.c
+  tests/unit/test_cache.c
   tests/unit/test_size_class.c
   tests/unit/test_segment.c
   tests/unit/test_ym_slab.c
@@ -105,7 +103,7 @@ function(ym_add_stress_test name)
   set_tests_properties(${name} PROPERTIES LABELS stress TIMEOUT 600)
 endfunction()
 
-ym_add_stress_test(stress_slab_cache)
+ym_add_stress_test(stress_cache_threads)
 ym_add_stress_test(stress_lock)
 ym_add_stress_test(stress_thread_slot)
 ym_add_stress_test(stress_thread_slot_not_ready)

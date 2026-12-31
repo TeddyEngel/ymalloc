@@ -220,6 +220,7 @@ ym_slab_t* ym_heap_new_slab(ym_heap_t* heap, unsigned class_index)
 	assert(heap != NULL);
 	assert(heap != &ym_empty_heap);
 	assert(class_index < YM_CLASS_LIMIT);
+	assert(ym_class_descriptors[class_index].in_use);
 
 	ym_segment_t* segment = heap_segment_with_free_slab(heap);
 	if (segment == NULL)

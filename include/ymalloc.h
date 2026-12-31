@@ -17,4 +17,44 @@ void ym_free(void* pointer);
 /* Flushes the calling thread's remote free cache. */
 void ym_thread_flush(void);
 
+/* Fixed-size caches (docs/DESIGN.md section 9). A cache serves objects of
+ * one fixed size from its own heap slabs; at most YM_CACHE_LIMIT (256)
+ * caches exist at once.
+ *
+ * Session 1 limitation of ym_cache_destroy: it requires that every object
+ * of the cache has been freed and that either only the calling thread ever
+ * used the cache, or that every other thread using it has exited (their
+ * heaps were pooled and their empty slabs retired at exit). Calling it in
+ * any other situation is undefined behaviour. */
+
+typedef struct ym_cache_s ym_cache_t;
+
+/* Creates a cache for objects of object_size bytes, aligned to align
+ * (0 or 8 means 8; otherwise a power of two up to 4096). constructor, when
+ * not NULL, runs on every object when it is first carved from a slab; it
+ * must not allocate. destructor, when not NULL, runs on every carved object
+ * when a slab is retired or the cache is destroyed; a destructor without a
+ * constructor is allowed. object_size must be at least 1 and the resulting
+ * slab footprint at most 8192 bytes; NULL on invalid parameters or when the
+ * cache class table is full. */
+ym_cache_t* ym_cache_create(const char* name, size_t object_size, size_t align,
+	void (*constructor)(void*, size_t), void (*destructor)(void*, size_t));
+
+/* Destroys a cache. See the session 1 limitation above. */
+void ym_cache_destroy(ym_cache_t* cache);
+
+/* Allocates one object from the calling thread's view of the cache. NULL
+ * only when the OS refuses memory. */
+void* ym_cache_alloc(ym_cache_t* cache);
+
+/* Frees an object that came from the cache. NULL object is ignored. */
+void ym_cache_free(ym_cache_t* cache, void* object);
+
+/* Retires every empty slab of the cache in the calling thread's heap,
+ * running destructors. Slabs of other threads are reaped by those threads. */
+void ym_cache_reap(ym_cache_t* cache);
+
+/* The cache name passed to ym_cache_create (truncated to 31 characters). */
+const char* ym_cache_name(const ym_cache_t* cache);
+
 #endif
