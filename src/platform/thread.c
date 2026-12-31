@@ -18,14 +18,13 @@
  * is correct, just slower. */
 #define YM_THREAD_SLOT_DIRECT_KEY_LIMIT 768
 
-/* The key is written once, during the first ym_thread_slot_initialize()
- * call, under ym_thread_slot_once. The mode starts at NOT_READY (zero
- * initialisation) and is written once by the same pthread_once call, after
- * the key exists, with a release store that publishes the key write. A
- * thread can also read the mode before initialisation, which is why it is
+/* The state word holds (key << YM_THREAD_SLOT_KEY_SHIFT) | mode. It starts at
+ * 0 (NOT_READY, static zero init) and is written exactly once by the
+ * pthread_once routine with a release store after the key exists. A thread
+ * can also read the state word before initialisation, which is why it is
  * atomic. */
 pthread_key_t ym_thread_slot_key;
-_Atomic int ym_thread_slot_mode;
+_Atomic(uintptr_t) ym_thread_slot_state;
 
 /* Installed by the first ym_thread_slot_initialize call with a strong CAS
  * from NULL (acq_rel) and read once by the once routine with an acquire
@@ -95,13 +94,24 @@ static void ym_thread_slot_create_key(void)
 		return;
 
 	if (ym_thread_slot_verify_direct_access())
-		/* release: publishes the key write; readers acquire-load the mode
-		 * before they use the key. */
-		ym_atomic_store_release(&ym_thread_slot_mode, YM_THREAD_SLOT_DIRECT);
+		/* release: pairs with the acquire loads in ym_thread_slot_set and
+		 * ym_thread_slot_initialize, which then read ym_thread_slot_key; the
+		 * fast path loads relaxed and takes the key from this same word. */
+		ym_atomic_store_release(&ym_thread_slot_state,
+			((uintptr_t)ym_thread_slot_key << YM_THREAD_SLOT_KEY_SHIFT) | YM_THREAD_SLOT_DIRECT);
 	else
-		/* release: pairs with the acquire loads in ym_thread_slot_get and
-		 * ym_thread_slot_set. */
-		ym_atomic_store_release(&ym_thread_slot_mode, YM_THREAD_SLOT_PTHREAD);
+		/* release: same pairing as the DIRECT store above. */
+		ym_atomic_store_release(&ym_thread_slot_state,
+			((uintptr_t)ym_thread_slot_key << YM_THREAD_SLOT_KEY_SHIFT) | YM_THREAD_SLOT_PTHREAD);
+}
+
+/* Out-of-line pthread_getspecific read for PTHREAD mode; NULL for NOT_READY.
+ * Kept out of the inline fast path so ym_thread_slot_get contains no call. */
+YM_NOINLINE void* ym_thread_slot_get_fallback(uintptr_t state)
+{
+	if ((state & YM_THREAD_SLOT_MODE_MASK) == YM_THREAD_SLOT_NOT_READY)
+		return NULL;
+	return pthread_getspecific((pthread_key_t)(state >> YM_THREAD_SLOT_KEY_SHIFT));
 }
 
 int ym_thread_slot_initialize(ym_thread_exit_function on_thread_exit)
@@ -110,7 +120,7 @@ int ym_thread_slot_initialize(ym_thread_exit_function on_thread_exit)
 	 * Once the key exists every later call is a no-op and never touches the
 	 * exit function again, which keeps concurrent ym_heap_bind callers off
 	 * the installation path. */
-	if (ym_atomic_load_acquire(&ym_thread_slot_mode) != YM_THREAD_SLOT_NOT_READY)
+	if ((ym_atomic_load_acquire(&ym_thread_slot_state) & YM_THREAD_SLOT_MODE_MASK) != YM_THREAD_SLOT_NOT_READY)
 		return 0;
 
 	/* Strong CAS from NULL with acq_rel: the first caller wins and keeps its
@@ -129,7 +139,7 @@ void ym_thread_slot_set(void* value)
 	/* acquire: pairs with the release store in ym_thread_slot_create_key, so
 	 * the key is visible before pthread_setspecific reads it. NOT_READY
 	 * means the key does not exist yet, so the set is a no-op. */
-	if (ym_atomic_load_acquire(&ym_thread_slot_mode) == YM_THREAD_SLOT_NOT_READY)
+	if ((ym_atomic_load_acquire(&ym_thread_slot_state) & YM_THREAD_SLOT_MODE_MASK) == YM_THREAD_SLOT_NOT_READY)
 		return;
 	pthread_setspecific(ym_thread_slot_key, value);
 }
@@ -137,13 +147,13 @@ void ym_thread_slot_set(void* value)
 int ym_thread_slot_is_ready(void)
 {
 	/* relaxed: pairs with the release store in ym_thread_slot_create_key;
-	 * the mode is only used as a flag here, the key is not touched. */
-	return ym_atomic_load_relaxed(&ym_thread_slot_mode) != YM_THREAD_SLOT_NOT_READY;
+	 * the state word is only used as a flag here, the key is not touched. */
+	return (ym_atomic_load_relaxed(&ym_thread_slot_state) & YM_THREAD_SLOT_MODE_MASK) != YM_THREAD_SLOT_NOT_READY;
 }
 
 int ym_thread_slot_is_direct(void)
 {
 	/* relaxed: pairs with the release store in ym_thread_slot_create_key;
-	 * the mode is only used as a flag here, the key is not touched. */
-	return ym_atomic_load_relaxed(&ym_thread_slot_mode) == YM_THREAD_SLOT_DIRECT;
+	 * the state word is only used as a flag here, the key is not touched. */
+	return (ym_atomic_load_relaxed(&ym_thread_slot_state) & YM_THREAD_SLOT_MODE_MASK) == YM_THREAD_SLOT_DIRECT;
 }

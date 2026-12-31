@@ -27,20 +27,21 @@ typedef void (*ym_thread_exit_function)(void* value);
 #define YM_THREAD_SLOT_NOT_READY 0
 #define YM_THREAD_SLOT_DIRECT    1
 #define YM_THREAD_SLOT_PTHREAD   2
+#define YM_THREAD_SLOT_MODE_MASK ((uintptr_t)3)
+#define YM_THREAD_SLOT_KEY_SHIFT 2
 
-/* The key and the mode. The key is written exactly once, during the first
- * ym_thread_slot_initialize() call, under pthread_once. The mode starts at
- * NOT_READY and is written exactly once by that same pthread_once call,
+/* The state word holds (key << YM_THREAD_SLOT_KEY_SHIFT) | mode. It starts at
+ * 0 (NOT_READY, static zero init) and is written exactly once by the
+ * pthread_once routine in ym_thread_slot_create_key with a release store,
  * after the key exists: DIRECT when the direct TSD read verified, otherwise
  * PTHREAD; it stays NOT_READY when key creation failed. A thread can also
- * read the mode BEFORE initialisation, so it is atomic: the initialising
- * thread publishes it with a release store, and a reader that then uses the
- * key (ym_thread_slot_get, ym_thread_slot_set) acquire-loads the mode, which
- * makes the key write visible. Readers that only use the mode as a flag
- * (ym_thread_slot_is_ready, ym_thread_slot_is_direct) load it relaxed. The
- * key itself needs no atomicity once the mode is acquire-loaded. */
+ * read the state BEFORE initialisation, so it is atomic. ym_thread_slot_key
+ * stays a plain variable for the cold paths (set, verify): they acquire-load
+ * the state word first, which makes the key write visible. Readers that only
+ * use the mode as a flag (ym_thread_slot_is_ready, ym_thread_slot_is_direct)
+ * load the state word relaxed. */
 extern pthread_key_t ym_thread_slot_key;
-extern _Atomic int ym_thread_slot_mode;
+extern _Atomic(uintptr_t) ym_thread_slot_state;
 
 /* Creates the key once and registers on_thread_exit as the thread-exit
  * destructor. Call from a single thread before any other use, or protect the
@@ -48,25 +49,29 @@ extern _Atomic int ym_thread_slot_mode;
  * Returns 0 on success. */
 int ym_thread_slot_initialize(ym_thread_exit_function on_thread_exit);
 
+/* Out-of-line pthread_getspecific read for PTHREAD mode; NULL for NOT_READY.
+ * Kept out of ym_thread_slot_get so the fast path contains no call. */
+void* ym_thread_slot_get_fallback(uintptr_t state);
+
 /* Fast read of the calling thread's slot value, NULL if never set, and NULL
  * when the slot is not initialised yet (mode NOT_READY). */
 YM_INLINE void* ym_thread_slot_get(void)
 {
-	/* acquire: pairs with the release store in ym_thread_slot_create_key,
-	 * so the key is visible before it is read below. */
-	int mode = ym_atomic_load_acquire(&ym_thread_slot_mode);
+	/* relaxed: pairs with the release store in ym_thread_slot_create_key.
+	 * The key travels in this same word, so the indexed load below depends
+	 * on it by address; nothing else is published through the key, and the
+	 * TSD slot itself is written only by this thread. */
+	uintptr_t state = ym_atomic_load_relaxed(&ym_thread_slot_state);
 #if defined(__APPLE__) && defined(__aarch64__)
-	if (YM_LIKELY(mode == YM_THREAD_SLOT_DIRECT))
+	if (YM_LIKELY((state & YM_THREAD_SLOT_MODE_MASK) == YM_THREAD_SLOT_DIRECT))
 	{
 		uintptr_t base;
 		__asm__ volatile ("mrs %0, tpidrro_el0" : "=r"(base));
 		base &= ~(uintptr_t)7;
-		return ((void**)base)[ym_thread_slot_key];
+		return ((void**)base)[state >> YM_THREAD_SLOT_KEY_SHIFT];
 	}
 #endif
-	if (mode == YM_THREAD_SLOT_NOT_READY)
-		return NULL;
-	return pthread_getspecific(ym_thread_slot_key);
+	return ym_thread_slot_get_fallback(state);
 }
 
 /* Stores value in the calling thread's slot through pthread_setspecific.

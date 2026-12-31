@@ -140,10 +140,10 @@ void test_SlotIsDirect_OnAppleArm64_ReturnsOne(void)
 
 	// Assert
 	TEST_ASSERT_EQUAL_INT(1, direct);
-	/* relaxed: the mode was published by the release store inside
+	/* relaxed: the state word was published by the release store inside
 	 * ym_thread_slot_initialize; this test only reads it as a flag. */
 	TEST_ASSERT_EQUAL_INT(YM_THREAD_SLOT_DIRECT,
-		ym_atomic_load_relaxed(&ym_thread_slot_mode));
+		(int)(ym_atomic_load_relaxed(&ym_thread_slot_state) & YM_THREAD_SLOT_MODE_MASK));
 #else
 	TEST_IGNORE_MESSAGE("direct TSD reads are only used on Apple arm64");
 #endif
@@ -161,6 +161,21 @@ void test_SlotIsReady_AfterInitialize_ReturnsOne(void)
 
 	// Assert
 	TEST_ASSERT_EQUAL_INT(1, ready);
+}
+
+void test_SlotState_AfterInitialize_HoldsKeyAndMode(void)
+{
+	// Arrange
+	TEST_ASSERT_EQUAL_INT(0, ym_thread_slot_initialize(test_thread_exit_callback));
+
+	// Act
+	/* relaxed: published by the release store in ym_thread_slot_create_key;
+	 * the test reads it once after initialize returned. */
+	uintptr_t state = ym_atomic_load_relaxed(&ym_thread_slot_state);
+
+	// Assert
+	TEST_ASSERT_EQUAL_UINT64((uint64_t)ym_thread_slot_key, (uint64_t)(state >> YM_THREAD_SLOT_KEY_SHIFT));
+	TEST_ASSERT_NOT_EQUAL(YM_THREAD_SLOT_NOT_READY, (int)(state & YM_THREAD_SLOT_MODE_MASK));
 }
 
 static void* test_thread_sets_slot_and_exits(void* argument)
@@ -199,5 +214,6 @@ void run_thread_tests(void)
 	RUN_TEST(test_SlotGet_OtherThread_SeesItsOwnValue);
 	RUN_TEST(test_SlotIsDirect_OnAppleArm64_ReturnsOne);
 	RUN_TEST(test_SlotIsReady_AfterInitialize_ReturnsOne);
+	RUN_TEST(test_SlotState_AfterInitialize_HoldsKeyAndMode);
 	RUN_TEST(test_ThreadExit_WithHeap_SendsHeapToPool);
 }
