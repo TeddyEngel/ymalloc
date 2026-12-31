@@ -16,6 +16,7 @@ void run_bench_statistics_tests(void);
 void run_bench_random_tests(void);
 void run_bench_allocator_tests(void);
 void run_bench_limits_tests(void);
+void run_bench_threads_tests(void);
 void cache_setUp(void);
 void ymalloc_setUp(void);
 
@@ -47,6 +48,7 @@ int main(void)
 	run_bench_random_tests();
 	run_bench_allocator_tests();
 	run_bench_limits_tests();
+	run_bench_threads_tests();
 
     return UNITY_END();
 }
