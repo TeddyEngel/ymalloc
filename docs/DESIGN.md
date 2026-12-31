@@ -444,7 +444,7 @@ Magazine size `YM_MAGAZINE_SIZE` (32). The pseudo-slab's `free` is the loaded ma
 
 - Free: if `local_count < YM_MAGAZINE_SIZE`, push onto `local_free`. Otherwise push the full previous magazine (`local_free`, `YM_MAGAZINE_SIZE` blocks) onto the class's depot, then start a new previous magazine with this block.
 - Allocate slow path (`free` is empty): if `local_free` is not empty, swap it in (`free = local_free`, `local_free = NULL`, counts swap). Else pop a full magazine from the depot. Else take `YM_MAGAZINE_SIZE` blocks from `ym_depot_pool`.
-- Depot: per class, under `ym_depot_pool.lock`, a stack of full magazines (each a chain of exactly `YM_MAGAZINE_SIZE` blocks, linked through a header kept in the first block: the first block's second word points at the next magazine). At most `YM_DEPOT_MAGAZINES_MAXIMUM` (64) magazines per class; a push beyond that returns the magazine's blocks to the slab pool instead.
+- Depot: per size class, under `ym_depot_pool.lock`, a static array of up to `YM_DEPOT_MAGAZINES_MAXIMUM` (64) full magazines used as a stack, each entry the first block of a chain of exactly `YM_MAGAZINE_SIZE` blocks linked through `next`. A push onto a full depot returns the magazine's blocks to the slab pool instead.
 - Exit: return `free` and `local_free` to the slab pool (not the depot) and unbind.
 
 Because B and C reuse the pseudo-slab shape, the fast paths in section 5 never branch on the strategy.
