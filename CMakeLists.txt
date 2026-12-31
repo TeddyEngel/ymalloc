@@ -86,11 +86,15 @@ add_library(ymalloc_bench STATIC
 target_include_directories(ymalloc_bench PUBLIC benchmarks)
 target_link_libraries(ymalloc_bench PUBLIC ymalloc_core)
 
-add_library(ymalloc_tools STATIC tools/trace_file.c tools/trace_generate.c)
+add_library(ymalloc_tools STATIC tools/trace_file.c tools/trace_generate.c tools/replay.c)
 target_include_directories(ymalloc_tools PUBLIC tools src)
+target_link_libraries(ymalloc_tools PUBLIC ymalloc_bench ymalloc_core)
 
 add_executable(ym_tracegen tools/ym_tracegen.c)
 target_link_libraries(ym_tracegen PRIVATE ymalloc_tools)
+
+add_executable(ym_replay tools/ym_replay.c)
+target_link_libraries(ym_replay PRIVATE ymalloc_tools)
 
 add_executable(test_all
   tests/unit/test_all.c
@@ -109,6 +113,7 @@ add_executable(test_all
   tests/unit/test_trace.c
   tests/unit/test_trace_file.c
   tests/unit/test_trace_generate.c
+  tests/unit/test_replay.c
   tests/unit/test_bench_statistics.c
   tests/unit/test_bench_random.c
   tests/unit/test_bench_allocator.c
