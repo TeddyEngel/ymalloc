@@ -142,6 +142,27 @@ void test_SizeClassWaste_AboveSixtyFour_IsAtMostTwentyFivePercent(void)
 	}
 }
 
+void test_DirectRanges_EveryClass_CoverExactlyItsDirectEntries(void)
+{
+	// Arrange
+	/* For every class the range [first, last] must contain exactly the direct
+	 * entries whose class is that class, and nothing else. Classes above the
+	 * direct limit carry the empty range first = 1, last = 0. */
+
+	// Act and Assert
+	for (unsigned class_index = 0; class_index < YM_SMALL_CLASS_COUNT; class_index++)
+	{
+		unsigned first = ym_direct_first_index[class_index];
+		unsigned last = ym_direct_last_index[class_index];
+		for (unsigned index = 0; index < YM_DIRECT_COUNT; index++)
+		{
+			int in_range = (index >= first) && (index <= last);
+			int is_class = ((unsigned)ym_direct_class[index] == class_index);
+			TEST_ASSERT_TRUE(in_range == is_class);
+		}
+	}
+}
+
 void run_size_class_tests(void)
 {
 	RUN_TEST(test_SizeClassSizes_Table_IsStrictlyIncreasing);
@@ -153,4 +174,5 @@ void run_size_class_tests(void)
 	RUN_TEST(test_SizeClassOfLarge_Boundaries_MatchTable);
 	RUN_TEST(test_SizeClassOf_SizesAboveEight_ReturnSixteenByteAlignedClassSize);
 	RUN_TEST(test_SizeClassWaste_AboveSixtyFour_IsAtMostTwentyFivePercent);
+	RUN_TEST(test_DirectRanges_EveryClass_CoverExactlyItsDirectEntries);
 }

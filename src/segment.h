@@ -54,7 +54,9 @@ _Static_assert(sizeof(ym_slab_t) <= 128, "slab metadata must stay below 128 byte
  * All block pointers are at least 8-byte aligned, so the bits are free. */
 #define YM_NOTIFY_NONE  ((uintptr_t)0)
 #define YM_NOTIFY_WATCH ((uintptr_t)1)
-#define YM_NOTIFY_BUSY  ((uintptr_t)2)
+/* A notifier is in flight or the slab is linked in the owner's notified_slabs;
+ * only the owner's drain clears it. */
+#define YM_NOTIFY_NOTIFIED ((uintptr_t)2)
 #define YM_NOTIFY_MASK  ((uintptr_t)3)
 
 /* Per-class slow-path strategy (section 8). */

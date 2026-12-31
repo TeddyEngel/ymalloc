@@ -1,0 +1,803 @@
+#include "unity/unity.h"
+
+#include "ymalloc.h"
+
+#include <pthread.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "heap.h"
+#include "segment.h"
+#include "size_class.h"
+
+/* Tests for the public entry points (src/ymalloc.c). System malloc is used
+ * only for test bookkeeping arrays, never to exercise the allocator. */
+
+void ymalloc_setUp(void)
+{
+	ym_heap_library_initialize();
+}
+
+static int compare_uintptr_ascending(const void* left, const void* right)
+{
+	uintptr_t left_value = *(const uintptr_t*)left;
+	uintptr_t right_value = *(const uintptr_t*)right;
+	return (left_value > right_value) - (left_value < right_value);
+}
+
+void test_Malloc_EverySmallSize_ReturnsWritableAlignedMemory(void)
+{
+	// Arrange
+	ym_heap_library_initialize();
+
+	// Act and Assert: every size from 1 to 1024
+	for (size_t size = 1; size <= 1024; size++)
+	{
+		void* pointer = ym_malloc(size);
+		TEST_ASSERT_NOT_NULL(pointer);
+		memset(pointer, 0x5A, size);
+		if (size >= 16)
+			TEST_ASSERT_EQUAL_UINT64(0, (uintptr_t)pointer & 15);
+		else
+			TEST_ASSERT_EQUAL_UINT64(0, (uintptr_t)pointer & 7);
+		ym_free(pointer);
+	}
+
+	// Act and Assert: sizes 1025 to 8192 in steps of 7
+	for (size_t size = 1025; size <= 8192; size += 7)
+	{
+		void* pointer = ym_malloc(size);
+		TEST_ASSERT_NOT_NULL(pointer);
+		memset(pointer, 0x5A, size);
+		if (size >= 16)
+			TEST_ASSERT_EQUAL_UINT64(0, (uintptr_t)pointer & 15);
+		else
+			TEST_ASSERT_EQUAL_UINT64(0, (uintptr_t)pointer & 7);
+		ym_free(pointer);
+	}
+}
+
+void test_Malloc_Zero_ReturnsNonNull(void)
+{
+	// Act
+	void* pointer = ym_malloc(0);
+
+	// Assert
+	TEST_ASSERT_NOT_NULL(pointer);
+	ym_free(pointer);
+}
+
+void test_Malloc_AboveSmallMaximum_ReturnsNull(void)
+{
+	// Act
+	void* pointer = ym_malloc(8193);
+
+	// Assert
+	TEST_ASSERT_NULL(pointer);
+}
+
+void test_Free_Null_DoesNothing(void)
+{
+	// Act
+	ym_free(NULL);
+
+	// Assert: the allocator still works afterwards
+	void* pointer = ym_malloc(16);
+	TEST_ASSERT_NOT_NULL(pointer);
+	ym_free(pointer);
+}
+
+void test_MallocFree_SameSize_ReusesBlock(void)
+{
+	// Arrange
+	ym_heap_library_initialize();
+
+	// Act
+	void* first = ym_malloc(8192);
+	TEST_ASSERT_NOT_NULL(first);
+	void* second = ym_malloc(8192);
+	TEST_ASSERT_NOT_NULL(second);
+	TEST_ASSERT_TRUE(first != second);
+	ym_free(second);
+	void* third = ym_malloc(8192);
+
+	// Assert: the freed block comes back
+	TEST_ASSERT_EQUAL_PTR(second, third);
+
+	ym_free(first);
+	ym_free(third);
+}
+
+void test_Malloc_ManyObjects_AllDistinctAndNonOverlapping(void)
+{
+	const size_t object_count = 10000;
+	const size_t object_size = 48;
+
+	// Arrange
+	ym_heap_library_initialize();
+	uintptr_t* pointers = malloc(object_count * sizeof(uintptr_t));
+	TEST_ASSERT_NOT_NULL(pointers);
+
+	// Act
+	for (size_t index = 0; index < object_count; index++)
+	{
+		void* pointer = ym_malloc(object_size);
+		TEST_ASSERT_NOT_NULL(pointer);
+		pointers[index] = (uintptr_t)pointer;
+	}
+	qsort(pointers, object_count, sizeof(uintptr_t), compare_uintptr_ascending);
+
+	// Assert: every neighbouring pair is at least object_size apart
+	for (size_t index = 1; index < object_count; index++)
+		TEST_ASSERT_TRUE(pointers[index] - pointers[index - 1] >= object_size);
+
+	for (size_t index = 0; index < object_count; index++)
+		ym_free((void*)pointers[index]);
+	free(pointers);
+}
+
+void test_Malloc_FillManySlabs_FreeAll_SlabsRetiredExceptOne(void)
+{
+	unsigned class_index = ym_size_class_of(64);
+	size_t object_count = 3 * (YM_SLAB_SIZE / 64);
+
+	// Arrange
+	ym_heap_library_initialize();
+	void** pointers = malloc(object_count * sizeof(void*));
+	TEST_ASSERT_NOT_NULL(pointers);
+
+	// Act: fill three slabs, then free everything in allocation order
+	for (size_t index = 0; index < object_count; index++)
+	{
+		pointers[index] = ym_malloc(64);
+		TEST_ASSERT_NOT_NULL(pointers[index]);
+	}
+	for (size_t index = 0; index < object_count; index++)
+		ym_free(pointers[index]);
+
+	// Assert: only the last active slab survives, nothing is left on the full list
+	ym_heap_t* heap = ym_heap_thread();
+	TEST_ASSERT_NULL(heap->queues[class_index].full);
+	TEST_ASSERT_NOT_NULL(heap->queues[class_index].active);
+	TEST_ASSERT_NULL(heap->queues[class_index].active->next);
+
+	free(pointers);
+}
+
+void test_Malloc_SlabFull_MovesToFullListAndBackOnFree(void)
+{
+	unsigned class_index = ym_size_class_of(8192);
+
+	// Arrange
+	ym_heap_library_initialize();
+	void* pointers[9];
+
+	// Act: nine 8192-byte objects; one slab holds exactly eight
+	for (int index = 0; index < 9; index++)
+	{
+		pointers[index] = ym_malloc(8192);
+		TEST_ASSERT_NOT_NULL(pointers[index]);
+	}
+	ym_heap_t* heap = ym_heap_thread();
+	ym_slab_t* first = ym_slab_of(ym_segment_of(pointers[0]), pointers[0]);
+
+	// Assert: the first slab is full and on the full list
+	TEST_ASSERT_EQUAL_UINT(1, first->in_full);
+	TEST_ASSERT_EQUAL_PTR(first, heap->queues[class_index].full);
+
+	// Act: a local free brings the slab back
+	ym_free(pointers[0]);
+
+	// Assert
+	TEST_ASSERT_EQUAL_UINT(0, first->in_full);
+	TEST_ASSERT_EQUAL_PTR(first, heap->queues[class_index].active);
+
+	// Act: free the rest so the heap stays clean for later tests
+	for (int index = 1; index < 9; index++)
+		ym_free(pointers[index]);
+}
+
+/* Result passed out of the worker threads; Unity asserts must run on the
+ * main thread, so the workers record facts and the test asserts them. */
+typedef struct ym_remote_free_result_s
+{
+	void* pointers[8];
+	int same_slab;
+	int sets_equal;
+} ym_remote_free_result_t;
+
+typedef struct ym_notify_result_s
+{
+	void* pointers[10];
+	void* target;
+	void* reused;
+} ym_notify_result_t;
+
+typedef struct ym_heap_reuse_result_s
+{
+	ym_heap_t* heap;
+} ym_heap_reuse_result_t;
+
+static void* free_eight_pointers_thread(void* argument)
+{
+	void** pointers = (void**)argument;
+	for (int index = 0; index < 8; index++)
+		ym_free(pointers[index]);
+	return NULL;
+}
+
+/* Runs the whole remote-free exchange in a worker thread so it starts from
+ * a fresh heap; the worker frees everything before exiting so the heap
+ * returns to the pool empty. */
+static void* remote_free_owner_thread(void* argument)
+{
+	ym_remote_free_result_t* result = argument;
+
+	// Allocate eight 8192-byte objects: one slab holds exactly eight
+	for (int index = 0; index < 8; index++)
+	{
+		result->pointers[index] = ym_malloc(8192);
+		if (result->pointers[index] == NULL)
+			return NULL;
+	}
+
+	// Record whether all eight share one slab
+	ym_slab_t* slab = ym_slab_of(ym_segment_of(result->pointers[0]), result->pointers[0]);
+	result->same_slab = 1;
+	for (int index = 1; index < 8; index++)
+	{
+		ym_slab_t* other = ym_slab_of(ym_segment_of(result->pointers[index]), result->pointers[index]);
+		if (other != slab)
+		{
+			result->same_slab = 0;
+			break;
+		}
+	}
+
+	// Another thread frees all eight
+	pthread_t free_thread;
+	pthread_create(&free_thread, NULL, free_eight_pointers_thread, result->pointers);
+	pthread_join(free_thread, NULL);
+
+	// Allocate again and compare the two sets of pointers
+	void* second[8];
+	for (int index = 0; index < 8; index++)
+		second[index] = ym_malloc(8192);
+
+	uintptr_t first_sorted[8];
+	uintptr_t second_sorted[8];
+	for (int index = 0; index < 8; index++)
+	{
+		first_sorted[index] = (uintptr_t)result->pointers[index];
+		second_sorted[index] = (uintptr_t)second[index];
+	}
+	qsort(first_sorted, 8, sizeof(uintptr_t), compare_uintptr_ascending);
+	qsort(second_sorted, 8, sizeof(uintptr_t), compare_uintptr_ascending);
+	result->sets_equal = 1;
+	for (int index = 0; index < 8; index++)
+	{
+		if (first_sorted[index] != second_sorted[index])
+		{
+			result->sets_equal = 0;
+			break;
+		}
+	}
+
+	// Free everything so the heap returns to the pool empty
+	for (int index = 0; index < 8; index++)
+		ym_free(second[index]);
+	return NULL;
+}
+
+void test_Free_FromOtherThread_IsCollectedByOwner(void)
+{
+	// Arrange
+	ym_remote_free_result_t result;
+	memset(&result, 0, sizeof(result));
+
+	// Act
+	pthread_t worker;
+	pthread_create(&worker, NULL, remote_free_owner_thread, &result);
+	pthread_join(worker, NULL);
+
+	// Assert
+	TEST_ASSERT_TRUE(result.same_slab);
+	TEST_ASSERT_TRUE(result.sets_equal);
+}
+
+static void* free_single_pointer_thread(void* argument)
+{
+	ym_free(*(void**)argument);
+	return NULL;
+}
+
+/* Same worker-thread pattern as the test above: fresh heap, everything
+ * freed before the worker exits. */
+static void* remote_full_slab_owner_thread(void* argument)
+{
+	ym_notify_result_t* result = argument;
+
+	// Allocate ten 8192-byte objects; the first slab is full after eight
+	for (int index = 0; index < 10; index++)
+	{
+		result->pointers[index] = ym_malloc(8192);
+		if (result->pointers[index] == NULL)
+			return NULL;
+	}
+	result->target = result->pointers[0];
+
+	// Another thread frees the target, which sits in a watched full slab
+	pthread_t free_thread;
+	pthread_create(&free_thread, NULL, free_single_pointer_thread, &result->target);
+	pthread_join(free_thread, NULL);
+
+	// The next allocation must reuse the remotely freed block
+	result->reused = ym_malloc(8192);
+
+	// Free everything so the heap returns to the pool empty
+	for (int index = 1; index < 10; index++)
+		ym_free(result->pointers[index]);
+	ym_free(result->reused);
+	return NULL;
+}
+
+void test_Free_FromOtherThreadIntoFullSlab_NotifiesOwner(void)
+{
+	// Arrange
+	ym_notify_result_t result;
+	memset(&result, 0, sizeof(result));
+
+	// Act
+	pthread_t worker;
+	pthread_create(&worker, NULL, remote_full_slab_owner_thread, &result);
+	pthread_join(worker, NULL);
+
+	// Assert
+	TEST_ASSERT_NOT_NULL(result.reused);
+	TEST_ASSERT_EQUAL_PTR(result.target, result.reused);
+}
+
+static void* allocate_free_thread(void* argument)
+{
+	ym_heap_reuse_result_t* result = argument;
+	void* pointer = ym_malloc(64);
+	if (pointer != NULL)
+		ym_free(pointer);
+	result->heap = ym_heap_thread();
+	return NULL;
+}
+
+void test_ThreadExit_HeapReturnsToPoolAndIsReused(void)
+{
+	// Arrange
+	ym_heap_reuse_result_t first_result;
+	ym_heap_reuse_result_t second_result;
+	memset(&first_result, 0, sizeof(first_result));
+	memset(&second_result, 0, sizeof(second_result));
+
+	// Act: thread A allocates, frees and exits; thread B does the same
+	pthread_t first_thread;
+	pthread_create(&first_thread, NULL, allocate_free_thread, &first_result);
+	pthread_join(first_thread, NULL);
+
+	pthread_t second_thread;
+	pthread_create(&second_thread, NULL, allocate_free_thread, &second_result);
+	pthread_join(second_thread, NULL);
+
+	// Assert: B adopted A's heap from the pool
+	TEST_ASSERT_TRUE(first_result.heap != &ym_empty_heap);
+	TEST_ASSERT_EQUAL_PTR(first_result.heap, second_result.heap);
+}
+
+/* Handshake for the remote-batching tests: the owner and the freer exchange
+ * phases over a mutex and two condition variables; facts are recorded in the
+ * context and asserted on the main thread after both threads finished. */
+typedef struct ym_batch_handshake_s
+{
+	pthread_mutex_t mutex;
+	pthread_cond_t owner_condition;
+	pthread_cond_t freer_condition;
+	int phase;
+} ym_batch_handshake_t;
+
+static void batch_handshake_initialize(ym_batch_handshake_t* handshake)
+{
+	pthread_mutex_init(&handshake->mutex, NULL);
+	pthread_cond_init(&handshake->owner_condition, NULL);
+	pthread_cond_init(&handshake->freer_condition, NULL);
+	handshake->phase = 0;
+}
+
+typedef struct ym_batch_below_limit_result_s
+{
+	ym_batch_handshake_t handshake;
+	void* pointers[8];
+	ym_slab_t* slab;
+	uintptr_t bits_before_flush;
+	uintptr_t bits_after_flush;
+	int sets_equal;
+} ym_batch_below_limit_result_t;
+
+static void* batch_below_limit_freer_thread(void* argument)
+{
+	ym_batch_below_limit_result_t* result = argument;
+
+	/* Give the freer thread a heap of its own before freeing remotely. */
+	void* own = ym_malloc(16);
+	ym_free(own);
+
+	pthread_mutex_lock(&result->handshake.mutex);
+	while (result->handshake.phase < 1)
+		pthread_cond_wait(&result->handshake.freer_condition, &result->handshake.mutex);
+	for (int index = 0; index < 8; index++)
+		ym_free(result->pointers[index]);
+	result->handshake.phase = 2;
+	pthread_cond_broadcast(&result->handshake.owner_condition);
+	while (result->handshake.phase < 3)
+		pthread_cond_wait(&result->handshake.freer_condition, &result->handshake.mutex);
+	ym_thread_flush();
+	result->handshake.phase = 4;
+	pthread_cond_broadcast(&result->handshake.owner_condition);
+	pthread_mutex_unlock(&result->handshake.mutex);
+	return NULL;
+}
+
+static void* batch_below_limit_owner_thread(void* argument)
+{
+	ym_batch_below_limit_result_t* result = argument;
+
+	for (int index = 0; index < 8; index++)
+	{
+		result->pointers[index] = ym_malloc(8192);
+		if (result->pointers[index] == NULL)
+			return NULL;
+	}
+	result->slab = ym_slab_of(ym_segment_of(result->pointers[0]), result->pointers[0]);
+
+	pthread_t freer;
+	pthread_create(&freer, NULL, batch_below_limit_freer_thread, result);
+
+	pthread_mutex_lock(&result->handshake.mutex);
+	result->handshake.phase = 1;
+	pthread_cond_broadcast(&result->handshake.freer_condition);
+	while (result->handshake.phase < 2)
+		pthread_cond_wait(&result->handshake.owner_condition, &result->handshake.mutex);
+	result->bits_before_flush = ym_atomic_load_acquire(&result->slab->remote_free) & ~YM_NOTIFY_MASK;
+	result->handshake.phase = 3;
+	pthread_cond_broadcast(&result->handshake.freer_condition);
+	while (result->handshake.phase < 4)
+		pthread_cond_wait(&result->handshake.owner_condition, &result->handshake.mutex);
+	result->bits_after_flush = ym_atomic_load_acquire(&result->slab->remote_free) & ~YM_NOTIFY_MASK;
+	pthread_mutex_unlock(&result->handshake.mutex);
+	pthread_join(freer, NULL);
+
+	void* second[8];
+	for (int index = 0; index < 8; index++)
+		second[index] = ym_malloc(8192);
+
+	uintptr_t first_sorted[8];
+	uintptr_t second_sorted[8];
+	for (int index = 0; index < 8; index++)
+	{
+		first_sorted[index] = (uintptr_t)result->pointers[index];
+		second_sorted[index] = (uintptr_t)second[index];
+	}
+	qsort(first_sorted, 8, sizeof(uintptr_t), compare_uintptr_ascending);
+	qsort(second_sorted, 8, sizeof(uintptr_t), compare_uintptr_ascending);
+	result->sets_equal = 1;
+	for (int index = 0; index < 8; index++)
+	{
+		if (first_sorted[index] != second_sorted[index])
+		{
+			result->sets_equal = 0;
+			break;
+		}
+	}
+
+	for (int index = 0; index < 8; index++)
+		ym_free(second[index]);
+	return NULL;
+}
+
+void test_RemoteFree_BatchBelowLimit_StaysInFreeingThreadUntilFlush(void)
+{
+	// Arrange
+	ym_batch_below_limit_result_t result;
+	memset(&result, 0, sizeof(result));
+	batch_handshake_initialize(&result.handshake);
+
+	// Act
+	pthread_t owner;
+	pthread_create(&owner, NULL, batch_below_limit_owner_thread, &result);
+	pthread_join(owner, NULL);
+
+	// Assert: below the batch limit the blocks stayed in the freer's cache
+	TEST_ASSERT_EQUAL_UINT64(0, result.bits_before_flush);
+	TEST_ASSERT_TRUE(result.bits_after_flush != 0);
+	TEST_ASSERT_TRUE(result.sets_equal);
+}
+
+typedef struct ym_batch_limit_result_s
+{
+	ym_batch_handshake_t handshake;
+	void* pointers[64];
+	ym_slab_t* slab;
+	uintptr_t bits_after_limit;
+} ym_batch_limit_result_t;
+
+static void* batch_limit_freer_thread(void* argument)
+{
+	ym_batch_limit_result_t* result = argument;
+
+	void* own = ym_malloc(16);
+	ym_free(own);
+
+	pthread_mutex_lock(&result->handshake.mutex);
+	while (result->handshake.phase < 1)
+		pthread_cond_wait(&result->handshake.freer_condition, &result->handshake.mutex);
+	for (int index = 0; index < 32; index++)
+		ym_free(result->pointers[index]);
+	result->handshake.phase = 2;
+	pthread_cond_broadcast(&result->handshake.owner_condition);
+	while (result->handshake.phase < 3)
+		pthread_cond_wait(&result->handshake.freer_condition, &result->handshake.mutex);
+	pthread_mutex_unlock(&result->handshake.mutex);
+	return NULL;
+}
+
+static void* batch_limit_owner_thread(void* argument)
+{
+	ym_batch_limit_result_t* result = argument;
+
+	for (int index = 0; index < 64; index++)
+	{
+		result->pointers[index] = ym_malloc(1024);
+		if (result->pointers[index] == NULL)
+			return NULL;
+	}
+	result->slab = ym_slab_of(ym_segment_of(result->pointers[0]), result->pointers[0]);
+
+	pthread_t freer;
+	pthread_create(&freer, NULL, batch_limit_freer_thread, result);
+
+	pthread_mutex_lock(&result->handshake.mutex);
+	result->handshake.phase = 1;
+	pthread_cond_broadcast(&result->handshake.freer_condition);
+	while (result->handshake.phase < 2)
+		pthread_cond_wait(&result->handshake.owner_condition, &result->handshake.mutex);
+	result->bits_after_limit = ym_atomic_load_acquire(&result->slab->remote_free) & ~YM_NOTIFY_MASK;
+	result->handshake.phase = 3;
+	pthread_cond_broadcast(&result->handshake.freer_condition);
+	pthread_mutex_unlock(&result->handshake.mutex);
+	pthread_join(freer, NULL);
+
+	/* Reclaim the remotely freed blocks, then free everything locally. */
+	for (int index = 0; index < 32; index++)
+		ym_free(ym_malloc(1024));
+	for (int index = 32; index < 64; index++)
+		ym_free(result->pointers[index]);
+	return NULL;
+}
+
+void test_RemoteFree_ReachingBatchLimit_FlushesAutomatically(void)
+{
+	// Arrange
+	ym_batch_limit_result_t result;
+	memset(&result, 0, sizeof(result));
+	batch_handshake_initialize(&result.handshake);
+
+	// Act
+	pthread_t owner;
+	pthread_create(&owner, NULL, batch_limit_owner_thread, &result);
+	pthread_join(owner, NULL);
+
+	// Assert: the 32nd free hit the batch limit and flushed without a flush call
+	TEST_ASSERT_TRUE(result.bits_after_limit != 0);
+}
+
+typedef struct ym_batch_eviction_result_s
+{
+	ym_batch_handshake_t handshake;
+	void* pointers[136];
+	void* samples[17];
+	ym_slab_t* slabs[17];
+	int slabs_distinct;
+	int at_least_one_set;
+} ym_batch_eviction_result_t;
+
+static void* batch_eviction_freer_thread(void* argument)
+{
+	ym_batch_eviction_result_t* result = argument;
+
+	void* own = ym_malloc(16);
+	ym_free(own);
+
+	pthread_mutex_lock(&result->handshake.mutex);
+	while (result->handshake.phase < 1)
+		pthread_cond_wait(&result->handshake.freer_condition, &result->handshake.mutex);
+	for (int index = 0; index < 17; index++)
+		ym_free(result->samples[index]);
+	result->handshake.phase = 2;
+	pthread_cond_broadcast(&result->handshake.owner_condition);
+	while (result->handshake.phase < 3)
+		pthread_cond_wait(&result->handshake.freer_condition, &result->handshake.mutex);
+	pthread_mutex_unlock(&result->handshake.mutex);
+	return NULL;
+}
+
+static void* batch_eviction_owner_thread(void* argument)
+{
+	ym_batch_eviction_result_t* result = argument;
+
+	for (int index = 0; index < 136; index++)
+	{
+		result->pointers[index] = ym_malloc(8192);
+		if (result->pointers[index] == NULL)
+			return NULL;
+	}
+	result->slabs_distinct = 1;
+	for (int index = 0; index < 17; index++)
+	{
+		result->samples[index] = result->pointers[index * 8];
+		result->slabs[index] = ym_slab_of(ym_segment_of(result->samples[index]), result->samples[index]);
+		for (int other = 0; other < index; other++)
+		{
+			if (result->slabs[other] == result->slabs[index])
+			{
+				result->slabs_distinct = 0;
+				break;
+			}
+		}
+	}
+
+	pthread_t freer;
+	pthread_create(&freer, NULL, batch_eviction_freer_thread, result);
+
+	pthread_mutex_lock(&result->handshake.mutex);
+	result->handshake.phase = 1;
+	pthread_cond_broadcast(&result->handshake.freer_condition);
+	while (result->handshake.phase < 2)
+		pthread_cond_wait(&result->handshake.owner_condition, &result->handshake.mutex);
+	result->at_least_one_set = 0;
+	for (int index = 0; index < 17; index++)
+	{
+		uintptr_t bits = ym_atomic_load_acquire(&result->slabs[index]->remote_free) & ~YM_NOTIFY_MASK;
+		if (bits != 0)
+			result->at_least_one_set = 1;
+	}
+	result->handshake.phase = 3;
+	pthread_cond_broadcast(&result->handshake.freer_condition);
+	pthread_mutex_unlock(&result->handshake.mutex);
+	pthread_join(freer, NULL);
+
+	/* Reclaim the remotely freed samples, then free everything locally. */
+	for (int index = 0; index < 17; index++)
+		ym_free(ym_malloc(8192));
+	for (int index = 0; index < 136; index++)
+	{
+		int is_sample = 0;
+		for (int sample = 0; sample < 17; sample++)
+		{
+			if (result->pointers[index] == result->samples[sample])
+			{
+				is_sample = 1;
+				break;
+			}
+		}
+		if (!is_sample)
+			ym_free(result->pointers[index]);
+	}
+	return NULL;
+}
+
+void test_RemoteFree_TwoSlabsSameEntry_EvictionFlushesFirst(void)
+{
+	// Arrange
+	ym_batch_eviction_result_t result;
+	memset(&result, 0, sizeof(result));
+	batch_handshake_initialize(&result.handshake);
+
+	// Act
+	pthread_t owner;
+	pthread_create(&owner, NULL, batch_eviction_owner_thread, &result);
+	pthread_join(owner, NULL);
+
+	// Assert: 17 slabs over 16 entries force at least one eviction flush
+	TEST_ASSERT_TRUE(result.slabs_distinct);
+	TEST_ASSERT_TRUE(result.at_least_one_set);
+}
+
+typedef struct ym_batch_exit_result_s
+{
+	ym_batch_handshake_t handshake;
+	void* pointers[8];
+	ym_slab_t* slab;
+	uintptr_t bits_after_exit;
+} ym_batch_exit_result_t;
+
+static void* batch_exit_freer_thread(void* argument)
+{
+	ym_batch_exit_result_t* result = argument;
+
+	void* own = ym_malloc(16);
+	ym_free(own);
+
+	pthread_mutex_lock(&result->handshake.mutex);
+	while (result->handshake.phase < 1)
+		pthread_cond_wait(&result->handshake.freer_condition, &result->handshake.mutex);
+	for (int index = 0; index < 3; index++)
+		ym_free(result->pointers[index]);
+	result->handshake.phase = 2;
+	pthread_cond_broadcast(&result->handshake.owner_condition);
+	pthread_mutex_unlock(&result->handshake.mutex);
+	return NULL;
+}
+
+static void* batch_exit_owner_thread(void* argument)
+{
+	ym_batch_exit_result_t* result = argument;
+
+	for (int index = 0; index < 8; index++)
+	{
+		result->pointers[index] = ym_malloc(8192);
+		if (result->pointers[index] == NULL)
+			return NULL;
+	}
+	result->slab = ym_slab_of(ym_segment_of(result->pointers[0]), result->pointers[0]);
+
+	pthread_t freer;
+	pthread_create(&freer, NULL, batch_exit_freer_thread, result);
+
+	pthread_mutex_lock(&result->handshake.mutex);
+	result->handshake.phase = 1;
+	pthread_cond_broadcast(&result->handshake.freer_condition);
+	while (result->handshake.phase < 2)
+		pthread_cond_wait(&result->handshake.owner_condition, &result->handshake.mutex);
+	pthread_mutex_unlock(&result->handshake.mutex);
+	pthread_join(freer, NULL);
+
+	result->bits_after_exit = ym_atomic_load_acquire(&result->slab->remote_free) & ~YM_NOTIFY_MASK;
+
+	/* Reclaim the remotely freed blocks, then free everything locally. */
+	for (int index = 0; index < 3; index++)
+		ym_free(ym_malloc(8192));
+	for (int index = 3; index < 8; index++)
+		ym_free(result->pointers[index]);
+	return NULL;
+}
+
+void test_RemoteFree_ThreadExitWithPendingBatch_FlushesOnExit(void)
+{
+	// Arrange
+	ym_batch_exit_result_t result;
+	memset(&result, 0, sizeof(result));
+	batch_handshake_initialize(&result.handshake);
+
+	// Act
+	pthread_t owner;
+	pthread_create(&owner, NULL, batch_exit_owner_thread, &result);
+	pthread_join(owner, NULL);
+
+	// Assert: the freer's thread-exit destructor flushed the pending batch
+	TEST_ASSERT_TRUE(result.bits_after_exit != 0);
+}
+
+void run_ymalloc_tests(void)
+{
+	RUN_TEST(test_Malloc_EverySmallSize_ReturnsWritableAlignedMemory);
+	RUN_TEST(test_Malloc_Zero_ReturnsNonNull);
+	RUN_TEST(test_Malloc_AboveSmallMaximum_ReturnsNull);
+	RUN_TEST(test_Free_Null_DoesNothing);
+	RUN_TEST(test_MallocFree_SameSize_ReusesBlock);
+	RUN_TEST(test_Malloc_ManyObjects_AllDistinctAndNonOverlapping);
+	RUN_TEST(test_Malloc_FillManySlabs_FreeAll_SlabsRetiredExceptOne);
+	RUN_TEST(test_Malloc_SlabFull_MovesToFullListAndBackOnFree);
+	RUN_TEST(test_Free_FromOtherThread_IsCollectedByOwner);
+	RUN_TEST(test_Free_FromOtherThreadIntoFullSlab_NotifiesOwner);
+	RUN_TEST(test_ThreadExit_HeapReturnsToPoolAndIsReused);
+	RUN_TEST(test_RemoteFree_BatchBelowLimit_StaysInFreeingThreadUntilFlush);
+	RUN_TEST(test_RemoteFree_ReachingBatchLimit_FlushesAutomatically);
+	RUN_TEST(test_RemoteFree_TwoSlabsSameEntry_EvictionFlushesFirst);
+	RUN_TEST(test_RemoteFree_ThreadExitWithPendingBatch_FlushesOnExit);
+}

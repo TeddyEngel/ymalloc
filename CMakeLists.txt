@@ -45,11 +45,12 @@ endif()
 find_package(Threads REQUIRED)
 
 set(YM_SOURCES
-  src/slab_cache.c
-  src/slab.c
+  src/cache.c
   src/size_class.c
   src/segment.c
   src/ym_slab.c
+  src/heap.c
+  src/ymalloc.c
   src/platform/os.c
   src/platform/lock.c
   src/platform/thread.c
@@ -69,14 +70,16 @@ add_library(ymalloc_bench STATIC
   benchmarks/bench_timing.c
 )
 target_include_directories(ymalloc_bench PUBLIC benchmarks)
+target_link_libraries(ymalloc_bench PUBLIC ymalloc_core)
 
 add_executable(test_all
   tests/unit/test_all.c
-  tests/unit/test_slab.c
-  tests/unit/test_slab_cache.c
+  tests/unit/test_cache.c
   tests/unit/test_size_class.c
   tests/unit/test_segment.c
   tests/unit/test_ym_slab.c
+  tests/unit/test_heap.c
+  tests/unit/test_ymalloc.c
   tests/unit/test_os.c
   tests/unit/test_lock.c
   tests/unit/test_thread.c
@@ -100,10 +103,18 @@ function(ym_add_stress_test name)
   set_tests_properties(${name} PROPERTIES LABELS stress TIMEOUT 600)
 endfunction()
 
-ym_add_stress_test(stress_slab_cache)
+ym_add_stress_test(stress_cache_threads)
 ym_add_stress_test(stress_lock)
 ym_add_stress_test(stress_thread_slot)
+ym_add_stress_test(stress_thread_slot_not_ready)
 ym_add_stress_test(stress_slab_remote)
+ym_add_stress_test(stress_malloc_threads)
+ym_add_stress_test(stress_malloc_producer_consumer)
+ym_add_stress_test(stress_malloc_thread_churn)
+ym_add_stress_test(stress_thread_slot_initialize_race)
+ym_add_stress_test(stress_remote_batching)
+ym_add_stress_test(stress_remote_concurrent)
+ym_add_stress_test(stress_notify_bounce)
 
 add_executable(ym_bench
   benchmarks/ym_bench.c

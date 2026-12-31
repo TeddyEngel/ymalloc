@@ -32,6 +32,23 @@ const uint8_t ym_direct_class[YM_DIRECT_COUNT] =
 	 20,
 };
 
+/* Contiguous range of direct-table indices per class, derived from
+ * ym_direct_class above; do not edit by hand. Classes above the direct
+ * limit (size > YM_DIRECT_SIZE_MAXIMUM) have the empty range 1..0. */
+const uint8_t ym_direct_first_index[YM_SMALL_CLASS_COUNT] =
+{
+	  0,   2,   3,   5,   7,   9,  11,  13,  15,  17,  21,  25,  29,  33,  41,  49,
+	 57,  65,  81,  97, 113,   1,   1,   1,   1,   1,   1,   1,   1,   1,   1,   1,
+	  1,
+};
+
+const uint8_t ym_direct_last_index[YM_SMALL_CLASS_COUNT] =
+{
+	  1,   2,   4,   6,   8,  10,  12,  14,  16,  20,  24,  28,  32,  40,  48,  56,
+	 64,  80,  96, 112, 128,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+	  0,
+};
+
 unsigned ym_size_class_of_large(size_t size)
 {
 	assert(size > YM_DIRECT_SIZE_MAXIMUM);

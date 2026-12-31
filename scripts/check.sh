@@ -22,6 +22,11 @@ if [[ "${mode}" != "quick" ]]; then
 	cmake -B build-ubsan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DYM_UBSAN=ON
 	cmake --build build-ubsan -j
 	ctest --test-dir build-ubsan --output-on-failure
+
+	echo "=== debug ==="
+	cmake -B build-debug -DCMAKE_BUILD_TYPE=Debug -DYM_DEBUG=ON
+	cmake --build build-debug -j
+	ctest --test-dir build-debug --output-on-failure
 fi
 
 echo "check.sh: ALL PASSED"

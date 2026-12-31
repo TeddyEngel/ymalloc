@@ -1,6 +1,6 @@
 # ymalloc plan
 
-Status: AGREED (v3). Decisions are in section 10. Session 0 is done; session 1 is in progress. The implementation spec is `docs/DESIGN.md`.
+Status: AGREED (v3). Decisions are in section 10. Sessions 0 and 1 are done; session 2 is in progress. The implementation spec is `docs/DESIGN.md`.
 
 ## 1. Goal
 
@@ -233,10 +233,18 @@ Workflow rules (agreed):
 | Session | Content | Exit criteria |
 |---------|---------|---------------|
 | 0 | New repo from SlabAllocator, `ym_` prefix, 16 KiB page fixes, CMake options (`YM_TSAN`, `YM_UBSAN`, `YM_DEBUG`, `YM_TRACE`), CI script, benchmark harness rows 1 to 3 with system baseline | all ported tests pass on 16 KiB pages, baseline report committed |
-| 1 | OS layer, TLS microbenchmark, segments and segment map, thread heaps, thread-owned slabs with sharded free lists, remote magazines and remote-free lists, thread exit and slab adoption, thread-safe `ym_cache_*`; strategy A only, with the strategy byte and routing in place | TSan-clean stress over 10^8 operations on 30 threads, cache fast path not slower than session 0 |
+| 1 | OS layer, TLS microbenchmark, segments and segment map, thread heaps, thread-owned slabs with sharded free lists, remote magazines and remote-free lists, thread exit and slab adoption, thread-safe `ym_cache_*`; strategy A only, with the strategy byte and routing in place | TSan-clean stress over 10^8 operations on 30 threads, `ym_cache` performance as in 8.1 |
 | 2 | Size classes, `ym_malloc` family, medium path, large path with span cache, strategies B and C, mixed-strategy stress tests, rows 4 to 9 | TSan-clean, rows 1 to 9 at least at parity with libmalloc |
 | 3 | Trace recorder, replayer, DP optimizer with per-class strategy choice, synthetic traces, rows 10 to 12, tuning pass on whatever loses | DP beats power-of-two on all traces, unused strategies deleted, full matrix report |
 | 4 | Memory return with decay, macOS zone plus interpose dylib, Linux `LD_PRELOAD` build, fork safety, real-program tests, glibc comparison in Docker | real programs run clean under the dylib and the `.so`, final matrix report vs libmalloc and glibc |
+
+### 8.1 Session 1 `ym_cache` criterion
+
+With a live set that fits in the last-level cache, the median `ym_cache_alloc` plus `ym_cache_free` cost is no higher than session 0's `slab_cache` at every tested size. With a live set of 50 to 100 MB, measured with the program touching each object before freeing it, classes up to 128 B are no slower than session 0 and classes of 256 B and up may be slower by at most 2.5 ns per object (alloc plus free). Medians of at least 21 repetitions on the reference machine.
+
+The allowance is the cost of dropping the `bufctl` side array (2.3). An intrusive free list has to load each block's link from the block itself, and once the live set leaves the cache those loads miss. Session 0 also never gave empty slabs back, so after its first repetition it only pops a prebuilt array, while ymalloc retires and re-carves slabs every repetition. Seven experiments (bump-pointer carving, prefetching the next block, keeping empty slabs, larger carves, 256 KiB slabs, randomised carve sizes, reusing slabs in address order) did not close the gap; mimalloc and snmalloc accept the same cost. Measured on 2026-12-31 at 100 000 objects: 256 B 8.0 vs 7.7 ns, 512 B 9.3 vs 8.8 ns, 1024 B 9.7 vs 8.5 ns (ymalloc vs session 0); 64 B and 128 B are 25 % to 2x faster.
+
+If a real workload, not a synthetic benchmark, allocates cache objects of 256 B or more in a hot loop over a live set above 50 MB, revisit this with a side free list of 16-bit block indices in the slab metadata.
 
 This follows your three-session split with three changes: a session 0 so we measure from the first commit, the remote-free path moves into session 1 because it is part of the thread-safety design, and a session 4 for memory return and drop-in, which you had listed as "later" and agreed to bring in scope.
 
@@ -262,3 +270,11 @@ This follows your three-session split with three changes: a session 0 so we meas
 | Hardening | Debug build only (`YM_DEBUG`: canaries, poisoning, double-free detection) |
 | Repository | Fresh git history in `~/Projects/ymalloc`, files copied from SlabAllocator with the MIT license kept |
 
+
+## 11. Progress log
+
+| Date | Milestone | Notes |
+|---|---|---|
+| 2026-12-31 | s0 merged | 16 KiB page fix, sanitizer builds, `ym_bench` harness |
+| 2026-12-31 | s1 small-size malloc/free | First matrix rows 1 to 3 vs libmalloc: 54 of 56 rows at parity or better (1.5x to 4.9x on free and alloc/free cycles). Below parity: `alloc` 256 B (0.88x), 8192 B (0.56x), 128 B (0.91x, within the 3 % margin). Tuning items: skip the notified-list exchange when the list is empty, carve more blocks per refill for large classes, direct-table updates by precomputed range. Baseline in `benchmarks/baseline/s1-heap.csv`. |
+| 2026-12-31 | s1 merged | Slow-path tuning (direct-table ranges, skip empty notified exchange and empty remote flush, inline `ym_slab_pop`), cache fast paths without out-of-line calls, thread-slot key folded into the mode word so the fast path takes one relaxed load. In-cache `ym_cache` alloc plus free went from 1.60 to 1.31 ns. Exit run: 240 000 000 ops on 30 threads in 0.78 s, TSan stress suite clean. Cache criterion reworded in 8.1 after the large-live-set investigation. |

@@ -29,6 +29,14 @@ extern const uint32_t ym_size_class_sizes[YM_SMALL_CLASS_COUNT];
  * (size 0) holds class 0. */
 extern const uint8_t ym_direct_class[YM_DIRECT_COUNT];
 
+/* Contiguous range of direct-table indices that map to each class. The
+ * indices i with ym_direct_class[i] == class_index are contiguous, so a
+ * class owns [ym_direct_first_index[class_index], ym_direct_last_index[
+ * class_index]]. Classes whose size is above YM_DIRECT_SIZE_MAXIMUM have
+ * no direct entries and carry the empty range first = 1, last = 0. */
+extern const uint8_t ym_direct_first_index[YM_SMALL_CLASS_COUNT];
+extern const uint8_t ym_direct_last_index[YM_SMALL_CLASS_COUNT];
+
 /* Class index for YM_DIRECT_SIZE_MAXIMUM < size <= YM_SMALL_SIZE_MAXIMUM,
  * computed from the highest set bit: four classes per power of two.
  * Asserts outside that range. */

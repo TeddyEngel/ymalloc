@@ -126,6 +126,33 @@ A static `ym_empty_slab` has `free == NULL` and `reserved == 0`. A static, read-
 
 `direct[i]` must always point at the head of `queues[class].active` for the class of size `8 * i` (or at `ym_empty_slab` when the list is empty). Whenever the head of an active list for a class at or below 1024 bytes changes, the code updates every direct entry whose size maps to that class. Write one function, `heap_update_direct(heap, class_index)`, and call it from every place that changes a list head.
 
+### 4.3 Class descriptors
+
+```c
+typedef struct ym_class_descriptor_s
+{
+	uint32_t object_size;            /* footprint in the slab, including link padding */
+	uint32_t link_offset;            /* 3.3 */
+	uint32_t constructed_size;       /* size passed to constructor and destructor (caches), else object_size */
+	uint8_t strategy;                /* section 8 */
+	uint8_t in_use;                  /* cache classes: 1 while the cache exists */
+	ym_constructor_t constructor;    /* NULL for malloc classes */
+	ym_constructor_t destructor;     /* NULL for malloc classes */
+} ym_class_descriptor_t;
+
+extern ym_class_descriptor_t ym_class_descriptors[YM_CLASS_LIMIT];
+```
+
+Entries 0 to 32 are filled from the size-class table at library initialisation (`object_size = ym_size_class_size(i)`, `link_offset = 0`, strategy A). Cache entries are filled by `ym_cache_create` (section 9).
+
+### 4.4 Queue operations
+
+The heap keeps each class's active and full lists doubly linked through `slab->next` and `slab->previous`. All list operations are owner-only helpers in `heap.c`: push front, remove, move between lists. Every helper that can change the head of an active list calls `heap_update_direct` for that class (4.2).
+
+### 4.5 Getting a new slab
+
+`heap_new_slab(heap, class_index)`: walk `heap->segments` for a segment with `free_slab_count > 0` (remember the last segment that had one); if none, `ym_segment_create(heap)` and link it at the front of `heap->segments`. Take a slab, `ym_slab_initialize` it with the class descriptor and `owner = heap`, and push it on the front of the class's active list.
+
 ## 5. Fast paths
 
 ### 5.1 malloc (sizes up to 1024)
@@ -165,6 +192,23 @@ ym_free_remote(heap, slab, pointer);
 
 Session 1 only handles pointers from ymalloc. Foreign pointers are session 4.
 
+### 5.3 malloc slow path (strategy A)
+
+`ym_heap_allocate_slow(heap, class_index)`, owner thread only:
+
+1. If `heap == &ym_empty_heap`, bind a real heap (section 7) and continue with it.
+2. Flush the remote cache (6.2).
+3. Drain `heap->notified_slabs` (6.3).
+4. Walk the class's active list from the head. For each slab: `ym_slab_collect(slab)`; if that leaves `free` empty, `ym_slab_refill(slab, descriptor constructor)`. If `free` is now non-empty, move the slab to the head (if it is not already), update the direct table, pop a block and return it. Otherwise remember `next`, then if `ym_slab_try_watch(slab)` succeeds, move the slab to the full list and set `in_full = 1`; if it fails, blocks arrived or a notifier is busy, so leave the slab where it is and move on (do not loop on the same slab).
+5. No slab had a block: `heap_new_slab` (4.5), refill it, pop and return. If the OS refuses memory, return NULL.
+
+### 5.4 free slow path (owner)
+
+`ym_free_local_slow(heap, slab)` runs after the block is already on `local_free` and `used` was decremented:
+
+1. If `in_full`: remove the slab from the full list, clear `in_full`, `ym_slab_unwatch(slab)`, and push it on the front of the active list (direct table update).
+2. If `used == 0`, the slab is not the only slab on its active list, and `ym_slab_can_retire(slab)`: retire it (6.5).
+
 ## 6. Cross-thread frees
 
 ### 6.1 Remote push
@@ -178,11 +222,13 @@ for (;;)
 	uintptr_t state = old_value & YM_NOTIFY_MASK;
 	ym_block_t* old_head = (ym_block_t*)(old_value & ~YM_NOTIFY_MASK);
 	link(last, old_head);
-	uintptr_t new_state = (state == YM_NOTIFY_WATCH) ? YM_NOTIFY_BUSY : state;
+	uintptr_t new_state = (state == YM_NOTIFY_WATCH) ? YM_NOTIFY_NOTIFIED : state;
 	uintptr_t new_value = (uintptr_t)first | new_state;
-	/* release: publishes the block contents and links to the owner's acq_rel exchange in collect */
+	/* acq_rel: release publishes the block links to the owner's collect; acquire makes the
+	   owner's earlier read of notify_next (previous watch cycle) happen before this pusher
+	   rewrites it when the state was WATCH */
 	if (atomic_compare_exchange_weak_explicit(&slab->remote_free, &old_value, new_value,
-			memory_order_release, memory_order_relaxed))
+			memory_order_acq_rel, memory_order_relaxed))
 	{
 		if (state == YM_NOTIFY_WATCH)
 			notify_owner(slab);           /* 6.3 */
@@ -227,18 +273,19 @@ A slab on the owner's full list is not visited by malloc, so a remote free must 
 |---|---|---|
 | 0 | `YM_NOTIFY_NONE` | owner will see remote frees during normal collection |
 | 1 | `YM_NOTIFY_WATCH` | slab is on the full list; the next pusher must notify |
-| 2 | `YM_NOTIFY_BUSY` | a pusher is notifying right now |
+| 2 | `YM_NOTIFY_NOTIFIED` | a notifier is in flight, or the slab is linked in `heap->notified_slabs`; only the owner's drain clears it |
 
-- Owner moving a slab to its full list: CAS `remote_free` from exactly `(0 | NONE)` to `(0 | WATCH)`. If the CAS fails (blocks arrived, or BUSY), do not move it; collect instead.
-- Pusher seeing WATCH: its CAS stores BUSY (6.1). Then `notify_owner`:
-  1. `heap = atomic_load(&slab->owner, acquire)`.
-  2. `slab->notify_next = head`, then CAS-push the slab onto `heap->notified_slabs` (release on success, relaxed on failure; loop re-reads head and rewrites `notify_next`).
-  3. CAS `remote_free` state from BUSY to NONE, keeping the pointer bits (release).
-- Owner, on every malloc slow path: `list = atomic_exchange(&heap->notified_slabs, NULL, acquire)`. For each slab (read `notify_next` before touching it): if `in_full`, move it to the front of its class's active list and clear `in_full`.
-- The owner never retires (6.5) a slab whose state is BUSY. A pusher in BUSY state still writes to the slab's `remote_free`.
-- When the owner takes a slab off the full list for any other reason (a local free into it), it clears `in_full` and CASes the state from WATCH to NONE, keeping the pointer bits. If the state is BUSY the CAS fails and nothing more is needed: the pusher finishes and the stale entry in `notified_slabs` is harmless.
-- Retiring a slab clears `in_full`. Processing an entry from `notified_slabs` whose slab is not `in_full` (already moved back, or retired and reused) does nothing.
-- A slab is in `notified_slabs` at most once. Only the WATCH to BUSY transition pushes it, only the owner sets WATCH, and WATCH is set only inside the malloc slow path after that same call has drained `notified_slabs` (the drain is the first thing the slow path does). So any earlier entry for the slab has been popped before the slab can be watched again, and `notify_next` is never overwritten while the slab is still in the list.
+- Owner moving a slab to its full list: CAS `remote_free` from exactly `(0 | NONE)` to `(0 | WATCH)` (`ym_slab_try_watch`). If the CAS fails (blocks arrived, or NOTIFIED), do not move it.
+- Pusher seeing WATCH: its push CAS stores NOTIFIED in the same step (6.1). Then `notify_owner`: `heap = atomic_load(&slab->owner, acquire)`; `slab->notify_next = head`, then CAS-push the slab onto `heap->notified_slabs` (acq_rel on success, relaxed on failure; the loop rewrites `notify_next`). The pusher does nothing more to the state.
+- Owner drain, the first step of every malloc slow path, of thread exit and of `ym_cache_reap`: `list = atomic_exchange(&heap->notified_slabs, NULL, acquire)`. For each slab: read `notify_next` first, then `ym_slab_clear_notified` (CAS NOTIFIED to NONE keeping the pointer bits, release so the plain read of `notify_next` cannot sink past it), then, if `in_full`, move it to the front of its class's active list and clear `in_full`.
+- When the owner takes a slab off the full list for any other reason (a local free into it), it clears `in_full` and calls `ym_slab_unwatch` (WATCH to NONE, keeping pointer bits; nothing happens in any other state).
+- Exit and reap collect full-list slabs; any slab that ends up with free blocks goes back to the active list (`ym_heap_unfull_if_free`), so a full-list slab never holds free blocks.
+
+Invariants:
+
+1. `state == NOTIFIED` exactly when a notifier is in flight or the slab is linked in `notified_slabs`. `try_watch` needs NONE and retire needs NONE or WATCH (`ym_slab_can_retire`), so a listed slab can be neither re-watched nor retired, and `notify_next` is never rewritten while the slab is listed.
+2. A node in the owner's private drained list cannot be re-notified while the drain loop runs: re-notification needs WATCH, and only the owner sets WATCH, after the loop. That is why the Treiber push onto `notified_slabs` has no ABA problem.
+3. Retiring a WATCH slab is safe: `used == 0` means no block of the slab is outstanding anywhere, including in other threads' remote batches, so no pusher can exist.
 
 ### 6.4 Collect
 
@@ -250,11 +297,12 @@ A slab on the owner's full list is not visited by malloc, so a remote free must 
 
 ### 6.5 Retire
 
-When `used` reaches 0 in the owner (local free or after collect), and the state is not BUSY, and the slab is not the only active slab of its class, the slab is removed from its class list and returned to its segment's free mask. Keeping the last slab of a class avoids thrashing on alloc/free cycles. Memory return to the OS is session 4.
+When `used` reaches 0 in the owner (local free or after collect), and `ym_slab_can_retire(slab)` holds, and the slab is not the only active slab of its class, the slab is removed from its class list and returned to its segment's free mask. Keeping the last slab of a class avoids thrashing on alloc/free cycles. Memory return to the OS is session 4.
 
 ## 7. Thread lifecycle and the heap pool
 
-- `ym_thread_heap()` reads the TLS slot chosen in session 1's TLS benchmark (`docs/TLS.md` records the result).
+- `ym_thread_heap()` reads the TLS slot chosen in session 1's TLS benchmark (`docs/TLS.md` records the result) and returns `&ym_empty_heap` when the slot is NULL.
+- The thread slot has a mode: 0 not initialised, 1 direct TSD read, 2 `pthread_getspecific`. `ym_thread_slot_get` returns NULL in mode 0 without touching any key, so a malloc that runs before initialisation lands in the slow path instead of reading a random TSD slot. Library initialisation (`__attribute__((constructor(101)))` in `heap.c`, and again lazily from the slow path in case of very early calls) creates the key and fills the class descriptors.
 - Binding: the malloc slow path, seeing `&ym_empty_heap`, takes the pool lock; if the pool has a heap, pops it, otherwise allocates a new heap from the metadata allocator (platform `mmap`, never freed). Then it stores the heap in TLS and registers the thread-exit destructor (`pthread_key_create` once, `pthread_setspecific` per thread).
 - Thread exit: flush the remote cache, process `notified_slabs`, collect every slab, retire empty slabs, then push the heap onto the pool and set TLS back to `&ym_empty_heap` (frees during later destructors then go through the remote path, which is correct because the heap now belongs to the pool).
 - Adoption needs no per-slab work: slabs keep `owner == heap`, and the heap pointer moves to the new thread. Remote frees into a pooled heap's full slabs still notify `heap->notified_slabs`; the adopter processes them on its first slow path.
@@ -300,3 +348,54 @@ void ym_lock_release(ym_lock_t* lock);
 ## 11. Testing hooks
 
 To make internal state testable without exposing it in the public header, `src/ym_internal.h` declares internal functions, and unit tests include it. Tests for concurrent code live in `tests/stress/` as standalone programs that exit non-zero on failure and print one `OK` line on success.
+
+## 12. Session 2: medium spans, large objects, the full malloc API
+
+### 12.1 Medium classes and spans
+
+Medium classes continue the small table at four classes per power of two, from 10240 up to `YM_MEDIUM_SIZE_MAXIMUM` = 262144 (256 KiB): 10240, 12288, 14336, 16384, 20480, ..., 229376, 262144. That is 24 more classes, so `YM_SMALL_CLASS_COUNT` becomes `YM_SIZE_CLASS_COUNT` = 57 and `YM_CLASS_LIMIT` grows by 24. `ym_size_class_of_large` covers every size above 1024 up to the medium maximum with the same formula.
+
+A span is a run of `span_slabs` consecutive slabs in one segment that holds objects of one class. Every class gets `span_slabs = clamp(ceil(8 * class_size / YM_SLAB_SIZE), 1, 32)`: at least 8 objects per span, at most 32 slabs (2 MiB). Small classes up to 8192 keep `span_slabs = 1`, so session 1 behaviour is unchanged. The value lives in the class descriptor (`span_slabs`) and `ym_slab_initialize` computes `reserved = span_slabs * YM_SLAB_SIZE / object_size`.
+
+Metadata: the first slab of a span (the head) holds the real metadata. Every other slab of the span stores `head_offset` = its distance in slabs from the head (a new `uint8_t` field in `ym_slab_t`; 0 for heads and single slabs). Pointer to slab becomes:
+
+```c
+ym_slab_t* slab = &segment->slabs[index];
+slab -= slab->head_offset;
+```
+
+That is one extra load from the same cache line and one subtraction on the free path, with no branch.
+
+Segments hand out runs: `ym_segment_take_span(segment, count)` finds the lowest run of `count` set bits in `free_slab_mask`, clears them, zeroes the head metadata, writes `head_offset` into the followers, and returns the head. `ym_segment_return_span(head)` sets the bits again and clears the followers' `head_offset`. `ym_segment_take_slab` becomes `take_span(segment, 1)`. `heap_segment_with_free_slab` becomes "segment with a free run of `count`", which also needs `largest_free_run` or a scan; a scan of 64 bits is cheap enough.
+
+### 12.2 Large objects
+
+Sizes above `YM_MEDIUM_SIZE_MAXIMUM` go to the large path. A large allocation is its own region reserved with `ym_os_reserve_aligned(round_up(size + page, page), YM_SEGMENT_SIZE)`. The first page holds a `ym_segment_t` header whose `slabs[0]` describes the region:
+
+- `slabs[0].strategy = YM_KIND_LARGE` (a new value 3 for the strategy byte),
+- `slabs[0].owner = NULL` (no heap ever equals NULL, so `ym_free`'s owner test fails and the call reaches `ym_heap_free_remote`, which dispatches on the strategy byte),
+- the region size and the requested size in two new `size_t` fields of the segment header (`large_region_size`, `large_requested_size`).
+
+The user pointer is `region + page_size`, so `ym_segment_of(pointer)` is the region start and `ym_slab_of` gives `slabs[0]` (index 0, `head_offset` 0). The fast paths do not change.
+
+A process-wide large cache keeps up to 16 freed regions (at most 64 MiB in total) in a lock-protected array, searched first-fit by region size within 25 %. Regions older than 1 s (`ym_os_now()` monotonic clock) or beyond the limits are released at the next large free. Session 4 adds `madvise` for cached regions.
+
+### 12.3 Strategy byte values
+
+`YM_STRATEGY_A = 0`, `YM_STRATEGY_B = 1`, `YM_STRATEGY_C = 2`, `YM_KIND_LARGE = 3`. `ym_heap_free_remote` switches on all four.
+
+### 12.4 calloc, realloc, usable size, aligned allocation
+
+- `ym_calloc(count, size)`: overflow check with `__builtin_mul_overflow`, then `ym_malloc` and `memset`. Fresh large regions come zeroed from the OS and skip the memset; cached ones do not.
+- `ym_usable_size(pointer)`: class size for slabs, `large_region_size - page_size` for large regions, 0 for NULL.
+- `ym_realloc(pointer, size)`: a NULL pointer behaves like `ym_malloc(size)`; size 0 frees the block and returns `ym_malloc(0)`, matching Apple's behaviour of returning a minimum-size block. If the new size fits in the current usable size and is at least half of it, return the same pointer. Otherwise allocate, copy `min(old usable, new size)`, free. Large to large growth tries the large cache first, then copies.
+- `ym_posix_memalign`, `ym_aligned_alloc`, `ym_memalign`, `ym_valloc`: alignment must be a power of two and a multiple of `sizeof(void*)` (posix_memalign returns `EINVAL` otherwise). For alignment up to 16 use `ym_malloc`. Otherwise pick the smallest class whose size is at least `max(size, alignment)` and is a multiple of `alignment`: spans start on 64 KiB boundaries and objects sit at multiples of the class size, so every object of such a class is aligned. Power-of-two classes exist up to 256 KiB, so this always works for alignment up to 256 KiB. Larger alignments, or sizes above the medium maximum, use the large path with the region reserved at `max(YM_SEGMENT_SIZE, alignment)` alignment and the user pointer at `region + max(page, alignment)`; the header still sits at the region start, so `ym_segment_of` only works when `alignment < YM_SEGMENT_SIZE`; larger alignments are rejected with `ENOMEM` (documented limitation).
+
+### 12.5 Strategies B and C
+
+Both use a per-heap pseudo-slab per class, a `ym_slab_t` embedded in the heap (an array `pseudo[YM_CLASS_LIMIT]` would cost too much; use a small table of 16 pseudo-slabs allocated on first use and indexed through `queues[class].pseudo`). The pseudo-slab's `free` list is what the fast path pops. Its `owner` is NULL so frees always take the remote path, which dispatches on the strategy byte of the real slab the block came from.
+
+- B: real slabs belong to a shared per-class pool protected by a `ym_lock_t`; their `owner` is `&ym_shared_owner` (a static dummy heap). Refill takes up to `batch` blocks from the shared slabs under the lock into the pseudo-slab. Free pushes the block onto the pseudo-slab's `local_free`; when it holds `batch` blocks, they go back under the lock (`ym_slab_push_local` on the real slab of each block, which is fine under the lock because the shared owner is the lock).
+- C: the pseudo-slab's `free` is the loaded magazine and `local_free` the previous magazine, both counted. Full magazines go to a per-class depot (lock-protected stack of chains with counts); empty ones are just counters. Refill swaps in a full magazine from the depot, else takes blocks from real slabs owned by `&ym_depot_owner` under the depot lock.
+
+Session 2 implements B and C behind the strategy byte, selectable per class with `ym_class_set_strategy(class_index, strategy)` before any allocation of that class (tests and the optimizer use it). Session 3 decides the defaults.
