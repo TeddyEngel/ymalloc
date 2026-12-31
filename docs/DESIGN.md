@@ -126,6 +126,33 @@ A static `ym_empty_slab` has `free == NULL` and `reserved == 0`. A static, read-
 
 `direct[i]` must always point at the head of `queues[class].active` for the class of size `8 * i` (or at `ym_empty_slab` when the list is empty). Whenever the head of an active list for a class at or below 1024 bytes changes, the code updates every direct entry whose size maps to that class. Write one function, `heap_update_direct(heap, class_index)`, and call it from every place that changes a list head.
 
+### 4.3 Class descriptors
+
+```c
+typedef struct ym_class_descriptor_s
+{
+	uint32_t object_size;            /* footprint in the slab, including link padding */
+	uint32_t link_offset;            /* 3.3 */
+	uint32_t constructed_size;       /* size passed to constructor and destructor (caches), else object_size */
+	uint8_t strategy;                /* section 8 */
+	uint8_t in_use;                  /* cache classes: 1 while the cache exists */
+	ym_constructor_t constructor;    /* NULL for malloc classes */
+	ym_constructor_t destructor;     /* NULL for malloc classes */
+} ym_class_descriptor_t;
+
+extern ym_class_descriptor_t ym_class_descriptors[YM_CLASS_LIMIT];
+```
+
+Entries 0 to 32 are filled from the size-class table at library initialisation (`object_size = ym_size_class_size(i)`, `link_offset = 0`, strategy A). Cache entries are filled by `ym_cache_create` (section 9).
+
+### 4.4 Queue operations
+
+The heap keeps each class's active and full lists doubly linked through `slab->next` and `slab->previous`. All list operations are owner-only helpers in `heap.c`: push front, remove, move between lists. Every helper that can change the head of an active list calls `heap_update_direct` for that class (4.2).
+
+### 4.5 Getting a new slab
+
+`heap_new_slab(heap, class_index)`: walk `heap->segments` for a segment with `free_slab_count > 0` (remember the last segment that had one); if none, `ym_segment_create(heap)` and link it at the front of `heap->segments`. Take a slab, `ym_slab_initialize` it with the class descriptor and `owner = heap`, and push it on the front of the class's active list.
+
 ## 5. Fast paths
 
 ### 5.1 malloc (sizes up to 1024)
@@ -164,6 +191,23 @@ ym_free_remote(heap, slab, pointer);
 `slab->owner` is read with a relaxed load. It is written once, with a release store, when the slab is initialised by its owner, before any pointer into the slab is handed out, and a pointer can only reach another thread through some synchronising operation of the program, so the reader always sees the final value.
 
 Session 1 only handles pointers from ymalloc. Foreign pointers are session 4.
+
+### 5.3 malloc slow path (strategy A)
+
+`ym_heap_allocate_slow(heap, class_index)`, owner thread only:
+
+1. If `heap == &ym_empty_heap`, bind a real heap (section 7) and continue with it.
+2. Flush the remote cache (6.2).
+3. Drain `heap->notified_slabs` (6.3).
+4. Walk the class's active list from the head. For each slab: `ym_slab_collect(slab)`; if that leaves `free` empty, `ym_slab_refill(slab, descriptor constructor)`. If `free` is now non-empty, move the slab to the head (if it is not already), update the direct table, pop a block and return it. Otherwise remember `next`, then if `ym_slab_try_watch(slab)` succeeds, move the slab to the full list and set `in_full = 1`; if it fails, blocks arrived or a notifier is busy, so leave the slab where it is and move on (do not loop on the same slab).
+5. No slab had a block: `heap_new_slab` (4.5), refill it, pop and return. If the OS refuses memory, return NULL.
+
+### 5.4 free slow path (owner)
+
+`ym_free_local_slow(heap, slab)` runs after the block is already on `local_free` and `used` was decremented:
+
+1. If `in_full`: remove the slab from the full list, clear `in_full`, `ym_slab_unwatch(slab)`, and push it on the front of the active list (direct table update).
+2. If `used == 0`, the slab is not the only slab on its active list, and `ym_slab_notify_state(slab) != YM_NOTIFY_BUSY`: retire it (6.5).
 
 ## 6. Cross-thread frees
 
@@ -254,7 +298,8 @@ When `used` reaches 0 in the owner (local free or after collect), and the state 
 
 ## 7. Thread lifecycle and the heap pool
 
-- `ym_thread_heap()` reads the TLS slot chosen in session 1's TLS benchmark (`docs/TLS.md` records the result).
+- `ym_thread_heap()` reads the TLS slot chosen in session 1's TLS benchmark (`docs/TLS.md` records the result) and returns `&ym_empty_heap` when the slot is NULL.
+- The thread slot has a mode: 0 not initialised, 1 direct TSD read, 2 `pthread_getspecific`. `ym_thread_slot_get` returns NULL in mode 0 without touching any key, so a malloc that runs before initialisation lands in the slow path instead of reading a random TSD slot. Library initialisation (`__attribute__((constructor(101)))` in `heap.c`, and again lazily from the slow path in case of very early calls) creates the key and fills the class descriptors.
 - Binding: the malloc slow path, seeing `&ym_empty_heap`, takes the pool lock; if the pool has a heap, pops it, otherwise allocates a new heap from the metadata allocator (platform `mmap`, never freed). Then it stores the heap in TLS and registers the thread-exit destructor (`pthread_key_create` once, `pthread_setspecific` per thread).
 - Thread exit: flush the remote cache, process `notified_slabs`, collect every slab, retire empty slabs, then push the heap onto the pool and set TLS back to `&ym_empty_heap` (frees during later destructors then go through the remote path, which is correct because the heap now belongs to the pool).
 - Adoption needs no per-slab work: slabs keep `owner == heap`, and the heap pointer moves to the new thread. Remote frees into a pooled heap's full slabs still notify `heap->notified_slabs`; the adopter processes them on its first slow path.
