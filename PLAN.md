@@ -262,3 +262,10 @@ This follows your three-session split with three changes: a session 0 so we meas
 | Hardening | Debug build only (`YM_DEBUG`: canaries, poisoning, double-free detection) |
 | Repository | Fresh git history in `~/Projects/ymalloc`, files copied from SlabAllocator with the MIT license kept |
 
+
+## 11. Progress log
+
+| Date | Milestone | Notes |
+|---|---|---|
+| 2026-12-31 | s0 merged | 16 KiB page fix, sanitizer builds, `ym_bench` harness |
+| 2026-12-31 | s1 small-size malloc/free | First matrix rows 1 to 3 vs libmalloc: 54 of 56 rows at parity or better (1.5x to 4.9x on free and alloc/free cycles). Below parity: `alloc` 256 B (0.88x), 8192 B (0.56x), 128 B (0.91x, within the 3 % margin). Tuning items: skip the notified-list exchange when the list is empty, carve more blocks per refill for large classes, direct-table updates by precomputed range. Baseline in `benchmarks/baseline/s1-heap.csv`. |
