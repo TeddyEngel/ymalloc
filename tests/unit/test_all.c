@@ -6,6 +6,7 @@ void run_ym_slab_tests(void);
 void run_heap_tests(void);
 void run_ymalloc_tests(void);
 void run_large_tests(void);
+void run_slab_pool_tests(void);
 void run_cache_tests(void);
 void run_os_tests(void);
 void run_lock_tests(void);
@@ -35,6 +36,7 @@ int main(void)
 	run_heap_tests();
 	run_ymalloc_tests();
 	run_large_tests();
+	run_slab_pool_tests();
 	run_cache_tests();
 	run_os_tests();
 	run_lock_tests();
