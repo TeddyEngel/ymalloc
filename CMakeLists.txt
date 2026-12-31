@@ -50,6 +50,7 @@ set(YM_SOURCES
   src/size_class.c
   src/segment.c
   src/ym_slab.c
+  src/heap.c
   src/platform/os.c
   src/platform/lock.c
   src/platform/thread.c
@@ -77,6 +78,7 @@ add_executable(test_all
   tests/unit/test_size_class.c
   tests/unit/test_segment.c
   tests/unit/test_ym_slab.c
+  tests/unit/test_heap.c
   tests/unit/test_os.c
   tests/unit/test_lock.c
   tests/unit/test_thread.c

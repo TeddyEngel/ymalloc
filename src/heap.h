@@ -1,0 +1,134 @@
+#ifndef YM_HEAP_H
+#define YM_HEAP_H
+
+#include <stdatomic.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "segment.h"
+#include "size_class.h"
+#include "ym_slab.h"
+
+/* Heap data structures (docs/DESIGN.md section 4). One heap per thread;
+ * the malloc and free entry points land in a later task, so this header
+ * carries the structures, the class descriptors, the empty heap and slab,
+ * the queue helpers, the direct-table maintenance and slab acquisition. */
+
+/* Maximum number of live ym_cache_t objects, and the number of open remote
+ * free batches per heap (section 6.2). */
+#define YM_CACHE_LIMIT 256
+#define YM_CLASS_LIMIT (YM_SMALL_CLASS_COUNT + YM_CACHE_LIMIT)
+#define YM_REMOTE_BATCH_COUNT 16
+#define YM_REMOTE_BATCH_LIMIT 32
+
+/* Per-class geometry (docs/DESIGN.md section 4.3). Entries 0 to
+ * YM_SMALL_CLASS_COUNT - 1 are filled from the size-class table by
+ * ym_heap_library_initialize; cache entries are filled by ym_cache_create
+ * in a later task. */
+typedef struct ym_class_descriptor_s
+{
+	uint32_t object_size;            /* footprint in the slab, including link padding */
+	uint32_t link_offset;            /* section 3.3 */
+	uint32_t constructed_size;       /* size passed to constructor and destructor (caches), else object_size */
+	uint8_t strategy;                /* section 8 */
+	uint8_t in_use;                  /* cache classes: 1 while the cache exists */
+	ym_constructor_t constructor;    /* NULL for malloc classes */
+	ym_constructor_t destructor;     /* NULL for malloc classes */
+} ym_class_descriptor_t;
+
+/* Doubly linked active and full lists of one class (section 4.4). Both
+ * lists are owner-thread only. */
+typedef struct ym_class_queue_s
+{
+	ym_slab_t* active;     /* slabs that may have free blocks; head is the current slab */
+	ym_slab_t* full;       /* slabs with no free blocks; remote frees bring them back through notification */
+} ym_class_queue_t;
+
+/* One open remote free batch (section 6.2). */
+typedef struct ym_remote_batch_s
+{
+	ym_slab_t* slab;       /* NULL when the entry is empty */
+	ym_block_t* first;
+	ym_block_t* last;
+	uint32_t count;
+} ym_remote_batch_t;
+
+typedef struct ym_remote_cache_s
+{
+	ym_remote_batch_t batches[YM_REMOTE_BATCH_COUNT];   /* 16 */
+} ym_remote_cache_t;
+
+typedef struct ym_heap_s
+{
+	ym_slab_t* direct[YM_DIRECT_COUNT];        /* size -> current slab for sizes <= 1024; never NULL */
+	ym_class_queue_t queues[YM_CLASS_LIMIT];
+	ym_remote_cache_t remote_cache;            /* section 6.2 */
+	ym_segment_t* segments;                    /* segments this heap carves slabs from */
+	ym_segment_t* last_segment_with_free_slab; /* owner thread only: segment to try first in heap_new_slab */
+	_Atomic(ym_slab_t*) notified_slabs;        /* MPSC stack of full slabs that received a remote free */
+	struct ym_heap_s* pool_next;               /* heap pool link, under the pool lock */
+	uint64_t thread_identifier;                /* for debugging and asserts */
+} ym_heap_t;
+
+/* Class descriptors, filled by ym_heap_library_initialize (section 4.3). */
+extern ym_class_descriptor_t ym_class_descriptors[YM_CLASS_LIMIT];
+
+/* Read-only fallback slab: free NULL, reserved 0, owner NULL (section 4.1).
+ * Popping from it in the fast path finds free == NULL and falls into the
+ * slow path, so no fast-path code ever tests for NULL. */
+extern ym_slab_t ym_empty_slab;
+
+/* Read-only fallback heap: every direct entry points at ym_empty_slab
+ * (section 4.1). Only valid after ym_heap_library_initialize has run;
+ * library_initialize fills direct[] at startup. A new thread's TLS heap
+ * pointer starts here. */
+extern ym_heap_t ym_empty_heap;
+
+/* Fills the small-class descriptors (0 to YM_SMALL_CLASS_COUNT - 1) and the
+ * direct entries of ym_empty_heap. Idempotent: protected by pthread_once.
+ * Safe to call from any thread, any number of times. */
+void ym_heap_library_initialize(void);
+
+/* Reserves zeroed page-aligned memory for a new heap, points every direct
+ * entry at ym_empty_slab, and returns it. NULL on failure. The heap has no
+ * segments and no slabs until the first ym_heap_new_slab. */
+ym_heap_t* ym_heap_create(void);
+
+/* Releases every segment and the heap memory. Tests only: the owner must
+ * hold no live objects and no other thread may reference the heap. Does
+ * nothing for NULL or for &ym_empty_heap. */
+void ym_heap_destroy_for_tests(ym_heap_t* heap);
+
+/* Direct-table maintenance (section 4.2): no-op for classes whose size is
+ * above YM_DIRECT_SIZE_MAXIMUM. Otherwise every direct entry whose class is
+ * class_index is set to the head of queues[class_index].active, or to
+ * ym_empty_slab when the list is empty. Owner thread only. */
+void ym_heap_update_direct(ym_heap_t* heap, unsigned class_index);
+
+/* Pushes slab at the front of *list, which must be either
+ * &queues[class_index].active or &queues[class_index].full, and keeps
+ * next/previous consistent. Calls ym_heap_update_direct when list is the
+ * active list. Owner thread only. */
+void ym_heap_queue_push_front(ym_heap_t* heap, ym_slab_t** list, ym_slab_t* slab, unsigned class_index);
+
+/* Unlinks slab from *list (head, middle or tail) and sets the removed
+ * slab's next and previous to NULL. Calls ym_heap_update_direct when list
+ * is the active list. Owner thread only. */
+void ym_heap_queue_remove(ym_heap_t* heap, ym_slab_t** list, ym_slab_t* slab, unsigned class_index);
+
+/* Takes a slab from a segment with free slabs, creating and linking a new
+ * segment when none has any (section 4.5), initialises it from the class
+ * descriptor with owner = heap, and pushes it at the front of the class's
+ * active list. Returns the slab, or NULL when the OS refuses memory.
+ * Owner thread only; never call on &ym_empty_heap. */
+ym_slab_t* ym_heap_new_slab(ym_heap_t* heap, unsigned class_index);
+
+/* Retire mechanics (section 6.5); the caller checks the conditions (used
+ * == 0, state not BUSY, not the only active slab). Removes the slab from
+ * its class list (full when in_full, else active), clears in_full, runs
+ * the class destructor on every carved block when the descriptor has one
+ * (block i at start + i * object_size, called with constructed_size), then
+ * returns the slab to its segment. Owner thread only. */
+void ym_heap_retire_slab(ym_heap_t* heap, ym_slab_t* slab);
+
+#endif
