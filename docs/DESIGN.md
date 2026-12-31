@@ -513,7 +513,7 @@ The format lives in `src/trace_format.h`, shared by the recorder and the tools.
 
   `waste(i, j) = sum over m in (i, j] of count[m] * (s[j] - s[m])  +  tail(s[j]) * slabs(i, j)`
 
-  with `tail(c) = slab_size mod c` and `slabs(i, j) = ceil(sum count[m] * c / slab_size)`. Prefix sums of `count` and `count * s` make `waste` O(1), so the DP is O(K * N^2). The largest observed size is always a class.
+  with `span(c) = slab_size * clamp(ceil(32 * c / slab_size), 1, 32)` (the heap's span rule, 12.1), `tail(c) = span(c) mod c` and `slabs(i, j) = ceil(sum count[m] * c / span(c))`. Prefix sums of `count` and `count * s` make `waste` O(1), so the DP is O(K * N^2). The largest observed size is always a class.
 - Output: a header with `YM_GENERATED_CLASS_COUNT` and the class sizes, plus a comment with the total waste. The build does not consume it yet; using DP classes at runtime needs a generic size lookup and is a tuning item.
 - `--evaluate` prints, for each trace, the total waste (same formula) for power-of-two classes, the default ymalloc table and the DP classes with the same class count. Session 3 succeeds when DP beats power-of-two on every synthetic trace.
 
