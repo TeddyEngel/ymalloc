@@ -27,12 +27,6 @@
 #define YM_CLASS_LIMIT (YM_CACHE_CLASS_FIRST + YM_CACHE_LIMIT)
 #define YM_REMOTE_BATCH_COUNT 16
 #define YM_REMOTE_BATCH_LIMIT 32
-/* Maximum number of size classes that may use strategy B or C at once
- * (docs/DESIGN.md section 12.5); each bound class takes one pseudo-slab. */
-#define YM_PSEUDO_SLAB_LIMIT 16
-/* Blocks a strategy B thread takes from, or returns to, the shared pool in
- * one batch (section 12.5.3). */
-#define YM_POOL_BATCH 32
 /* Minimum number of objects a span holds (docs/DESIGN.md 12.1). Benchmarks
  * showed the slab lifecycle (take, init, watch CAS, unwatch CAS, retire)
  * firing every 8 objects made the 8192 B alloc 27 % slower than libmalloc;
@@ -55,24 +49,12 @@ typedef struct ym_class_descriptor_s
 	ym_constructor_t destructor;     /* NULL for malloc classes */
 } ym_class_descriptor_t;
 
-/* Pseudo-slab (docs/DESIGN.md section 12.5.2): the per-class stand-in a
- * strategy B or C thread allocates from. It is never inside a segment and
- * its owner stays NULL. Owner thread only. */
-typedef struct ym_pseudo_slab_s
-{
-	ym_slab_t slab;          /* the fast path pops slab.free; owner NULL, never inside a segment */
-	uint32_t free_count;     /* C: blocks on slab.free when the magazine was loaded, B: unused */
-	uint32_t local_count;    /* blocks on slab.local_free */
-	unsigned class_index;
-} ym_pseudo_slab_t;
-
 /* Doubly linked active and full lists of one class (section 4.4). Both
  * lists are owner-thread only. */
 typedef struct ym_class_queue_s
 {
 	ym_slab_t* active;     /* slabs that may have free blocks; head is the current slab */
 	ym_slab_t* full;       /* slabs with no free blocks; remote frees bring them back through notification */
-	struct ym_pseudo_slab_s* pseudo; /* bound pseudo-slab for B and C classes, NULL otherwise; owner only */
 } ym_class_queue_t;
 
 /* One open remote free batch (section 6.2). */
@@ -94,8 +76,6 @@ typedef struct ym_heap_s
 {
 	ym_slab_t* direct[YM_DIRECT_COUNT];        /* size -> current slab for sizes <= 1024; never NULL */
 	ym_class_queue_t queues[YM_CLASS_LIMIT];
-	ym_pseudo_slab_t pseudo_slabs[YM_PSEUDO_SLAB_LIMIT]; /* one per bound B or C class, section 12.5.2; owner only */
-	uint32_t pseudo_count;                     /* number of bound pseudo-slabs; owner only */
 	ym_remote_cache_t remote_cache;            /* section 6.2 */
 	ym_segment_t* segments;                    /* segments this heap carves slabs from */
 	ym_segment_t* last_segment_with_free_slab; /* owner thread only: segment to try first in heap_new_slab */
@@ -125,14 +105,6 @@ extern ym_heap_t ym_empty_heap;
  * direct entries of ym_empty_heap. Idempotent: protected by pthread_once.
  * Safe to call from any thread, any number of times. */
 void ym_heap_library_initialize(void);
-
-/* Sets the slow-path strategy of one size class (docs/DESIGN.md section
- * 12.5). Returns 0, or -1 when class_index is not a size class, strategy is
- * not YM_STRATEGY_A, YM_STRATEGY_B or YM_STRATEGY_C, or the change would
- * make more than YM_PSEUDO_SLAB_LIMIT classes non-A. Must be called before
- * any allocation of that class: a class already in use keeps its existing
- * slabs and the strategy byte only steers new ones. */
-int ym_class_set_strategy(unsigned class_index, uint8_t strategy);
 
 /* Reserves zeroed page-aligned memory for a new heap, points every direct
  * entry at ym_empty_slab, and returns it. NULL on failure. The heap has no

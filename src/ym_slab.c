@@ -30,7 +30,7 @@ void ym_slab_initialize(ym_slab_t* slab, ym_segment_t* segment, struct ym_heap_s
 	size_t span_size = (size_t)slab->span_slabs * YM_SLAB_SIZE;
 	assert(object_size <= span_size);
 	assert(link_offset + 8 <= object_size);
-	assert(strategy <= YM_STRATEGY_C);
+	assert(strategy == YM_STRATEGY_A || strategy == YM_KIND_LARGE);
 
 	size_t slab_index = ym_slab_index_of_metadata(slab);
 

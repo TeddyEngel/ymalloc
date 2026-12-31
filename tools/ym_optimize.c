@@ -11,7 +11,7 @@
 #include "trace_file.h"
 
 /* Command line front end for the size-class optimizer (docs/DESIGN.md 13.5)
- * and the per-class strategy suggestions (docs/DESIGN.md 13.6). */
+ * and the per-class statistics (docs/DESIGN.md 13.6). */
 
 #define YM_OPTIMIZE_DEFAULT_CLASS_COUNT 53
 #define YM_OPTIMIZE_DEFAULT_SLAB_SIZE 65536
@@ -19,7 +19,7 @@
 
 static void print_usage(const char* program_name)
 {
-	fprintf(stderr, "usage: %s [--classes=K] [--slab-size=B] [--evaluate] [--strategies] trace...\n",
+	fprintf(stderr, "usage: %s [--classes=K] [--slab-size=B] [--evaluate] [--statistics] trace...\n",
 	        program_name);
 }
 
@@ -151,11 +151,11 @@ static int evaluate_trace(const char* trace_path, uint64_t slab_size)
 	return beats_power_of_two ? 0 : 1;
 }
 
-/* Prints the per-class strategy suggestions (docs/DESIGN.md 13.6). Every
+/* Prints the per-class statistics (docs/DESIGN.md 13.6). Every
  * trace is loaded, sorted and prepared on its own and its statistics are
  * summed. Lifetimes cannot be combined across traces without keeping every
  * one of them, so the reported median_lifetime is the first trace's. */
-static int strategies_traces(char** trace_paths, int trace_count)
+static int statistics_traces(char** trace_paths, int trace_count)
 {
 	ym_class_statistics_t total_statistics[YM_SIZE_CLASS_COUNT];
 	ym_class_statistics_t first_trace_statistics[YM_SIZE_CLASS_COUNT];
@@ -214,12 +214,9 @@ static int strategies_traces(char** trace_paths, int trace_count)
 	for (size_t class_index = 0; class_index < YM_SIZE_CLASS_COUNT; class_index++)
 		total_requests += total_statistics[class_index].requests;
 
-	char suggests[YM_SIZE_CLASS_COUNT];
 	for (size_t class_index = 0; class_index < YM_SIZE_CLASS_COUNT; class_index++)
 	{
 		const ym_class_statistics_t* class_statistics = &total_statistics[class_index];
-		suggests[class_index] =
-		    ym_class_suggest_strategy(total_statistics, (unsigned) class_index, total_requests);
 		if (class_statistics->requests == 0)
 			continue;
 
@@ -230,22 +227,11 @@ static int strategies_traces(char** trace_paths, int trace_count)
 		                                  ? 100.0 * (double) class_statistics->cross_thread_frees /
 		                                    (double) class_statistics->frees
 		                                  : 0.0;
-		printf("class=%zu size=%zu requests=%llu share=%.2f cross_thread=%.2f median_lifetime=%llu suggest=%c\n",
+		printf("class=%zu size=%zu requests=%llu share=%.2f cross_thread=%.2f median_lifetime=%llu\n",
 		       class_index, ym_size_class_size((unsigned) class_index),
 		       (unsigned long long) class_statistics->requests, share, cross_thread_share,
-		       (unsigned long long) class_statistics->median_lifetime, suggests[class_index]);
+		       (unsigned long long) class_statistics->median_lifetime);
 	}
-
-	printf("--strategies=");
-	int first_suggestion = 1;
-	for (size_t class_index = 0; class_index < YM_SIZE_CLASS_COUNT; class_index++)
-	{
-		if (total_statistics[class_index].requests == 0 || suggests[class_index] == 'A')
-			continue;
-		printf("%s%zu:%c", first_suggestion ? "" : ",", class_index, suggests[class_index]);
-		first_suggestion = 0;
-	}
-	printf("\n");
 
 	return 0;
 }
@@ -261,7 +247,7 @@ int main(int argc, char** argv)
 	size_t class_limit = YM_OPTIMIZE_DEFAULT_CLASS_COUNT;
 	uint64_t slab_size = YM_OPTIMIZE_DEFAULT_SLAB_SIZE;
 	int evaluate = 0;
-	int strategies = 0;
+	int statistics = 0;
 	int first_trace_index = argc;
 
 	for (int argument_index = 1; argument_index < argc; argument_index++)
@@ -273,8 +259,8 @@ int main(int argc, char** argv)
 			slab_size = strtoull(argument + 12, NULL, 10);
 		else if (strcmp(argument, "--evaluate") == 0)
 			evaluate = 1;
-		else if (strcmp(argument, "--strategies") == 0)
-			strategies = 1;
+		else if (strcmp(argument, "--statistics") == 0)
+			statistics = 1;
 		else
 		{
 			first_trace_index = argument_index;
@@ -288,8 +274,8 @@ int main(int argc, char** argv)
 		return 1;
 	}
 
-	if (strategies)
-		return strategies_traces(argv + first_trace_index, argc - first_trace_index);
+	if (statistics)
+		return statistics_traces(argv + first_trace_index, argc - first_trace_index);
 
 	if (evaluate)
 	{

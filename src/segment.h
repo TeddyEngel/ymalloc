@@ -25,7 +25,7 @@ typedef struct ym_slab_s
 	uint32_t object_size;             /* class size, including any link padding */
 	uint32_t link_offset;             /* offset of the free-list link inside a free object, 0 for malloc classes */
 	uint16_t class_index;
-	uint8_t strategy;                 /* YM_STRATEGY_A, _B or _C, see section 8 */
+	uint8_t strategy;                 /* YM_STRATEGY_A or YM_KIND_LARGE, see sections 8 and 12.3 */
 	uint8_t in_full;                  /* 1 when on the heap's full list, owner thread only */
 	uint8_t head_offset;              /* distance in slabs from the span head, 0 for heads and single slabs */
 	uint8_t span_slabs;               /* heads: number of slabs in the span (1 for single slabs) */
@@ -69,8 +69,6 @@ _Static_assert(sizeof(ym_slab_t) <= 128, "slab metadata must stay below 128 byte
 
 /* Per-class slow-path strategy (section 8). */
 #define YM_STRATEGY_A 0
-#define YM_STRATEGY_B 1
-#define YM_STRATEGY_C 2
 /* Strategy byte of a large region's slabs[0] (section 12.3). */
 #define YM_KIND_LARGE 3
 

@@ -12,7 +12,7 @@
 #include "unity/unity.h"
 
 /* Tests for the size histogram and class optimizer (docs/DESIGN.md 13.5) and
- * the per-class strategy statistics (docs/DESIGN.md 13.6). */
+ * the per-class statistics (docs/DESIGN.md 13.6). */
 
 #define YM_OPTIMIZE_TEST_SLAB_SIZE 65536
 #define YM_OPTIMIZE_TEST_TRACE_OPERATIONS 20000
@@ -246,7 +246,7 @@ static ym_trace_record_t make_record(uint64_t timestamp, uint64_t pointer, uint6
 	return record;
 }
 
-void test_ClassStatistics_CrossThreadFrees_SuggestsC(void)
+void test_ClassStatistics_CrossThreadFrees_CountsCrossThreadFrees(void)
 {
 	/* Arrange: thread 1 mallocs three 100-byte blocks, thread 2 frees two of
 	 * them, thread 1 frees the third. */
@@ -270,18 +270,17 @@ void test_ClassStatistics_CrossThreadFrees_SuggestsC(void)
 
 	unsigned class_index = ym_size_class_of(100);
 
-	/* Act and Assert: two of the three frees come from another thread, so
-	 * 2 * 2 > 3 gives C. Lifetimes 2, 2 and 5 have median 2. */
+	/* Act and Assert: two of the three frees come from another thread.
+	 * Lifetimes 2, 2 and 5 have median 2. */
 	TEST_ASSERT_TRUE(statistics[class_index].requests == 3);
 	TEST_ASSERT_TRUE(statistics[class_index].frees == 3);
 	TEST_ASSERT_TRUE(statistics[class_index].cross_thread_frees == 2);
 	TEST_ASSERT_TRUE(statistics[class_index].median_lifetime == 2);
-	TEST_ASSERT_TRUE(ym_class_suggest_strategy(statistics, class_index, 3) == 'C');
 
 	ym_replay_plan_destroy(&plan);
 }
 
-void test_ClassStatistics_RequestsOnly_SuggestsA(void)
+void test_ClassStatistics_RequestsOnly_CountsRequests(void)
 {
 	/* Arrange */
 	ym_trace_record_t records[2];
@@ -301,95 +300,8 @@ void test_ClassStatistics_RequestsOnly_SuggestsA(void)
 	TEST_ASSERT_TRUE(statistics[class_index].requests == 2);
 	TEST_ASSERT_TRUE(statistics[class_index].frees == 0);
 	TEST_ASSERT_TRUE(statistics[class_index].median_lifetime == 0);
-	TEST_ASSERT_TRUE(ym_class_suggest_strategy(statistics, class_index, 2) == 'A');
 
 	ym_replay_plan_destroy(&plan);
-}
-
-void test_ClassStatistics_LargeRareClass_SuggestsB(void)
-{
-	/* Arrange */
-	ym_class_statistics_t statistics[YM_SIZE_CLASS_COUNT];
-	memset(statistics, 0, sizeof(statistics));
-	unsigned class_index = ym_size_class_of(16384);
-	statistics[class_index].requests = 1;
-	TEST_ASSERT_TRUE(ym_size_class_size(class_index) > 8192);
-
-	/* Act and Assert: 1 * 200 < 1000 requests in total. */
-	TEST_ASSERT_TRUE(ym_class_suggest_strategy(statistics, class_index, 1000) == 'B');
-}
-
-void test_ClassStatistics_ProducerConsumer_EveryFreedClassSuggestsC(void)
-{
-	/* Arrange */
-	ym_trace_record_t* records = NULL;
-	size_t count = 0;
-	TEST_ASSERT_TRUE(ym_trace_generate("producer_consumer",
-	                                   YM_OPTIMIZE_TEST_TRACE_OPERATIONS, 1,
-	                                   &records, &count) == 0);
-
-	ym_trace_t trace = {records, count};
-	ym_trace_sort_by_timestamp(&trace);
-
-	ym_replay_plan_t plan = {NULL, 0, NULL, 0, NULL, 0};
-	TEST_ASSERT_TRUE(ym_replay_prepare(&trace, &plan) == 0);
-
-	ym_class_statistics_t statistics[YM_SIZE_CLASS_COUNT];
-	TEST_ASSERT_TRUE(ym_class_statistics_compute(&plan, statistics) == 0);
-
-	/* Act and Assert: producers hand every block to another thread, so every
-	 * class with frees is above the 50 % cross-thread share. */
-	uint64_t total_requests = 0;
-	for (size_t class_index = 0; class_index < YM_SIZE_CLASS_COUNT; class_index++)
-		total_requests += statistics[class_index].requests;
-	TEST_ASSERT_TRUE(total_requests > 0);
-
-	for (size_t class_index = 0; class_index < YM_SIZE_CLASS_COUNT; class_index++)
-	{
-		if (statistics[class_index].frees > 0)
-			TEST_ASSERT_TRUE(ym_class_suggest_strategy(statistics,
-			                                           (unsigned) class_index,
-			                                           total_requests) == 'C');
-	}
-
-	ym_replay_plan_destroy(&plan);
-	free(records);
-}
-
-void test_ClassStatistics_Uniform_EveryClassSuggestsA(void)
-{
-	/* Arrange */
-	ym_trace_record_t* records = NULL;
-	size_t count = 0;
-	TEST_ASSERT_TRUE(ym_trace_generate("uniform", YM_OPTIMIZE_TEST_TRACE_OPERATIONS, 1,
-	                                   &records, &count) == 0);
-
-	ym_trace_t trace = {records, count};
-	ym_trace_sort_by_timestamp(&trace);
-
-	ym_replay_plan_t plan = {NULL, 0, NULL, 0, NULL, 0};
-	TEST_ASSERT_TRUE(ym_replay_prepare(&trace, &plan) == 0);
-
-	ym_class_statistics_t statistics[YM_SIZE_CLASS_COUNT];
-	TEST_ASSERT_TRUE(ym_class_statistics_compute(&plan, statistics) == 0);
-
-	/* Act and Assert: threads only free their own blocks and every size is
-	 * at most 4096 bytes, so no class reaches C or B. */
-	uint64_t total_requests = 0;
-	for (size_t class_index = 0; class_index < YM_SIZE_CLASS_COUNT; class_index++)
-		total_requests += statistics[class_index].requests;
-	TEST_ASSERT_TRUE(total_requests > 0);
-
-	for (size_t class_index = 0; class_index < YM_SIZE_CLASS_COUNT; class_index++)
-	{
-		if (statistics[class_index].requests > 0)
-			TEST_ASSERT_TRUE(ym_class_suggest_strategy(statistics,
-			                                           (unsigned) class_index,
-			                                           total_requests) == 'A');
-	}
-
-	ym_replay_plan_destroy(&plan);
-	free(records);
 }
 
 void run_optimize_tests(void)
@@ -399,9 +311,6 @@ void run_optimize_tests(void)
 	RUN_TEST(test_OptimizeClasses_SmallHistogram_MatchesBruteForce);
 	RUN_TEST(test_OptimizeClasses_FewerSizesThanLimit_ReturnsAllSizes);
 	RUN_TEST(test_OptimizeClasses_GeneratedTraces_Dp16BeatsPowerOfTwo);
-	RUN_TEST(test_ClassStatistics_CrossThreadFrees_SuggestsC);
-	RUN_TEST(test_ClassStatistics_RequestsOnly_SuggestsA);
-	RUN_TEST(test_ClassStatistics_LargeRareClass_SuggestsB);
-	RUN_TEST(test_ClassStatistics_ProducerConsumer_EveryFreedClassSuggestsC);
-	RUN_TEST(test_ClassStatistics_Uniform_EveryClassSuggestsA);
+	RUN_TEST(test_ClassStatistics_CrossThreadFrees_CountsCrossThreadFrees);
+	RUN_TEST(test_ClassStatistics_RequestsOnly_CountsRequests);
 }

@@ -60,9 +60,4 @@ typedef struct ym_class_statistics_s
    on success, -1 on a bad argument or out of memory. */
 int ym_class_statistics_compute(const ym_replay_plan_t* plan, ym_class_statistics_t* statistics);
 
-/* Strategy suggestion for one class (docs/DESIGN.md 13.6): 'C' when frees > 0
-   and cross_thread_frees * 2 > frees; else 'B' when the class size is above
-   8192 and requests * 200 < total_requests; else 'A'. */
-char ym_class_suggest_strategy(const ym_class_statistics_t* statistics, unsigned class_index, uint64_t total_requests);
-
 #endif /* YM_OPTIMIZE_H */

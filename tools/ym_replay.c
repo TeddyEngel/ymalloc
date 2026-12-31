@@ -16,24 +16,16 @@
 #define YM_REPLAY_DEFAULT_REPETITIONS 5
 #define YM_REPLAY_CSV_ROW 11
 
-typedef struct ym_replay_strategy_s
-{
-	unsigned class_index;
-	uint8_t strategy;
-} ym_replay_strategy_t;
-
 typedef struct ym_replay_options_s
 {
 	const char* allocator_name; /* "all", "system" or "ymalloc" */
 	size_t repetitions;
-	const char* strategies;     /* "class:L,class:L" or NULL */
 } ym_replay_options_t;
 
 static void ym_replay_print_usage(const char* program_name)
 {
 	fprintf(stderr, "usage: %s <trace> [--allocator=system|ymalloc|all] "
-		"[--repetitions=N] [--strategies=class:L,class:L]\n", program_name);
-	fprintf(stderr, "L is A, B or C and applies to ymalloc only\n");
+		"[--repetitions=N]\n", program_name);
 }
 
 /* Copies the trace file name without its directory and extension. */
@@ -53,96 +45,6 @@ static char* ym_replay_trace_name(const char* path)
 	return copy;
 }
 
-/* Parses "class:L,class:L" into strategies. Returns 0 on success, -1 on a
- * bad entry or out of memory. */
-static int ym_replay_parse_strategies(const char* text, ym_replay_strategy_t** strategies_out,
-                                      size_t* count_out)
-{
-	*strategies_out = NULL;
-	*count_out = 0;
-
-	if (text == NULL || text[0] == '\0')
-		return 0;
-
-	size_t capacity = 8;
-	size_t count = 0;
-	ym_replay_strategy_t* strategies = malloc(capacity * sizeof(*strategies));
-	if (strategies == NULL)
-		return -1;
-
-	const char* cursor = text;
-	while (cursor[0] != '\0')
-	{
-		const char* entry_end = strchr(cursor, ',');
-		if (entry_end == NULL)
-			entry_end = cursor + strlen(cursor);
-		size_t entry_length = (size_t) (entry_end - cursor);
-
-		int valid = 0;
-		unsigned long class_value = 0;
-		uint8_t strategy = 0;
-
-		const char* colon = memchr(cursor, ':', entry_length);
-		if (colon != NULL && colon + 2 <= entry_end)
-		{
-			char* class_end = NULL;
-			class_value = strtoul(cursor, &class_end, 10);
-			if (class_end == colon && class_value <= 0xFFFFFFFFUL)
-			{
-				switch (colon[1])
-				{
-				case 'A': case 'a': strategy = YM_STRATEGY_A; break;
-				case 'B': case 'b': strategy = YM_STRATEGY_B; break;
-				case 'C': case 'c': strategy = YM_STRATEGY_C; break;
-				default: strategy = 0xFF; break;
-				}
-				valid = (strategy != 0xFF && colon + 2 == entry_end);
-			}
-		}
-
-		if (!valid)
-		{
-			free(strategies);
-			return -1;
-		}
-
-		if (count == capacity)
-		{
-			capacity *= 2;
-			ym_replay_strategy_t* grown = realloc(strategies, capacity * sizeof(*strategies));
-			if (grown == NULL)
-			{
-				free(strategies);
-				return -1;
-			}
-			strategies = grown;
-		}
-		strategies[count].class_index = (unsigned) class_value;
-		strategies[count].strategy = strategy;
-		count++;
-
-		cursor = (entry_end[0] == ',') ? entry_end + 1 : entry_end;
-	}
-
-	*strategies_out = strategies;
-	*count_out = count;
-	return 0;
-}
-
-/* Applies the strategies to the size classes; ymalloc only in effect. */
-static int ym_replay_apply_strategies(const ym_replay_strategy_t* strategies, size_t count)
-{
-	for (size_t index = 0; index < count; index++)
-	{
-		if (ym_class_set_strategy(strategies[index].class_index, strategies[index].strategy) != 0)
-		{
-			fprintf(stderr, "ym_replay: invalid strategy class %u\n", strategies[index].class_index);
-			return -1;
-		}
-	}
-	return 0;
-}
-
 int main(int argument_count, char** arguments)
 {
 	if (argument_count < 2)
@@ -151,7 +53,7 @@ int main(int argument_count, char** arguments)
 		return 1;
 	}
 
-	ym_replay_options_t options = { "all", YM_REPLAY_DEFAULT_REPETITIONS, NULL };
+	ym_replay_options_t options = { "all", YM_REPLAY_DEFAULT_REPETITIONS };
 
 	for (int argument_index = 2; argument_index < argument_count; argument_index++)
 	{
@@ -160,8 +62,6 @@ int main(int argument_count, char** arguments)
 			options.allocator_name = argument + 12;
 		else if (strncmp(argument, "--repetitions=", 14) == 0)
 			options.repetitions = (size_t) strtoull(argument + 14, NULL, 10);
-		else if (strncmp(argument, "--strategies=", 13) == 0)
-			options.strategies = argument + 13;
 		else
 		{
 			ym_replay_print_usage(arguments[0]);
@@ -212,25 +112,6 @@ int main(int argument_count, char** arguments)
 	if (plan.dropped > 0)
 		fprintf(stderr, "ym_replay: %zu dropped event(s): free or realloc without a live allocation\n",
 			plan.dropped);
-
-	ym_replay_strategy_t* strategies = NULL;
-	size_t strategy_count = 0;
-	if (ym_replay_parse_strategies(options.strategies, &strategies, &strategy_count) != 0)
-	{
-		fprintf(stderr, "ym_replay: bad --strategies value: %s\n", options.strategies);
-		ym_replay_plan_destroy(&plan);
-		ym_trace_destroy(&trace);
-		return 1;
-	}
-
-	if (ym_replay_apply_strategies(strategies, strategy_count) != 0)
-	{
-		free(strategies);
-		ym_replay_plan_destroy(&plan);
-		ym_trace_destroy(&trace);
-		return 1;
-	}
-	free(strategies);
 
 	char* trace_name = ym_replay_trace_name(trace_path);
 	if (trace_name == NULL)

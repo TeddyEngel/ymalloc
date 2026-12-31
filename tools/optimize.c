@@ -475,19 +475,3 @@ int ym_class_statistics_compute(const ym_replay_plan_t* plan, ym_class_statistic
 	free(lifetimes);
 	return 0;
 }
-
-char ym_class_suggest_strategy(const ym_class_statistics_t* statistics, unsigned class_index,
-                               uint64_t total_requests)
-{
-	if (statistics == NULL || class_index >= YM_SIZE_CLASS_COUNT)
-		return 'A';
-
-	const ym_class_statistics_t* class_statistics = &statistics[class_index];
-	if (class_statistics->frees > 0 &&
-	    class_statistics->cross_thread_frees * 2 > class_statistics->frees)
-		return 'C';
-	if (ym_size_class_size(class_index) > YM_SMALL_SIZE_MAXIMUM &&
-	    class_statistics->requests * 200 < total_requests)
-		return 'B';
-	return 'A';
-}
