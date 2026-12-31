@@ -448,3 +448,79 @@ Magazine size `YM_MAGAZINE_SIZE` (32). The pseudo-slab's `free` is the loaded ma
 - Exit: return `free` and `local_free` to the slab pool (not the depot) and unbind.
 
 Because B and C reuse the pseudo-slab shape, the fast paths in section 5 never branch on the strategy.
+
+## 13. Session 3: traces, replay, size-class optimizer
+
+### 13.1 Trace format
+
+A trace file starts with a 16-byte header, then fixed 40-byte records in the order they were flushed (not globally sorted; the replayer sorts by timestamp).
+
+```c
+typedef struct ym_trace_header_s
+{
+	char magic[8];            /* "YMTRACE1" */
+	uint32_t record_size;     /* sizeof(ym_trace_record_t) == 40 */
+	uint32_t reserved;
+} ym_trace_header_t;
+
+typedef struct ym_trace_record_s
+{
+	uint64_t timestamp;       /* monotonic nanoseconds */
+	uint64_t pointer;         /* result for allocations (0 on failure), argument for free */
+	uint64_t argument;        /* realloc: old pointer; aligned: alignment; else 0 */
+	uint64_t size;            /* requested size (calloc: count * size); free: 0 */
+	uint32_t thread;          /* small thread number, 1, 2, ... in order of first record */
+	uint8_t operation;        /* YM_TRACE_MALLOC 1, FREE 2, REALLOC 3, CALLOC 4, ALIGNED 5 */
+	uint8_t padding[3];
+} ym_trace_record_t;
+```
+
+The format lives in `src/trace_format.h`, shared by the recorder and the tools.
+
+### 13.2 Recorder (`src/trace.c`, built only with `YM_TRACE`)
+
+- Each heap owns a buffer of `YM_TRACE_BUFFER_RECORDS` (4096) records, reserved with `ym_os_reserve_aligned` when the heap is created; the owner thread appends without locks. Threads without a heap (`&ym_empty_heap`) append to one global buffer under a lock.
+- A full buffer is flushed with `write(2)` to the trace file under the global trace lock. The file is opened lazily with `open(2)` from the `YM_TRACE_FILE` environment variable (`getenv` does not allocate); no file means recording is off. The header is written by the first flush.
+- Thread exit flushes the heap's buffer; a `__attribute__((destructor))` flushes the global buffer and the calling thread's buffer at process exit.
+- The public entry points in `ymalloc.c` call `ym_trace_record(operation, pointer, argument, size)` after the operation, inside `#if YM_TRACE` only, so default builds carry no trace code.
+
+### 13.3 Replayer (`tools/ym_replay.c`)
+
+`ym_replay trace.bin --allocator=system|ymalloc [--repetitions=N] [--strategies=class:strategy,...]`
+
+- Loads all records, sorts them by timestamp, and gives every allocation event an index. Each free and realloc refers to the allocation event that produced its pointer (a hash map from trace pointer to the latest live allocation index, built in one pass). Pointers with no live allocation (foreign or failed) are dropped and counted.
+- One replay thread per trace thread number. Each replay thread walks its own events in order. An event that frees or reallocates a block allocated by another thread spins (with `sched_yield`) until that allocation has been executed (a per-allocation atomic "done" flag holding the replay pointer, acquire/release).
+- Every allocation writes its first byte. Reports wall time, operations per second and peak RSS, median of the repetitions, as one CSV line in the `ym_bench` format (row 11, benchmark `replay_<trace name>`).
+- `--strategies` calls `ym_class_set_strategy` before the replay (ymalloc only).
+
+### 13.4 Synthetic traces (`tools/ym_tracegen.c`)
+
+`ym_tracegen <kind> <output> [--operations=N] [--seed=S]` writes a trace in the format above with synthetic timestamps. Kinds:
+
+- `uniform`: 4 threads, sizes uniform in 8..4096, each thread keeps up to 1000 live blocks and frees a random one with probability 0.5.
+- `bimodal`: 4 threads, 90 % of sizes in 16..64, 10 % in 4096..65536.
+- `webserver`: 8 threads; per request, 20 to 60 small strings (8..256 B) freed at the end of the request, one buffer of 4 KiB to 1 MiB, and 20 % of the small blocks handed to another thread that frees them.
+- `producer_consumer`: 4 producer threads allocate 16..1024 B, 4 consumer threads free everything.
+
+### 13.5 Size-class optimizer (`tools/ym_optimize.c`)
+
+`ym_optimize --classes=K [--slab-size=65536] trace... > ym_size_classes.h`
+
+- Builds the histogram of requested sizes (allocations, calloc and realloc sizes up to `YM_MEDIUM_SIZE_MAXIMUM`). Sizes are rounded up to 16 bytes (8 for sizes up to 8), so every candidate class keeps the 16-byte alignment guarantee. If more than 4096 distinct rounded sizes remain, the granularity doubles until they fit.
+- Dynamic programming over the sorted distinct sizes `s[1..N]`: `cost[k][j]` is the least waste covering sizes `1..j` with `k` classes, where the last class is `s[j]` and covers `s[i+1..j]`:
+
+  `waste(i, j) = sum over m in (i, j] of count[m] * (s[j] - s[m])  +  tail(s[j]) * slabs(i, j)`
+
+  with `tail(c) = slab_size mod c` and `slabs(i, j) = ceil(sum count[m] * c / slab_size)`. Prefix sums of `count` and `count * s` make `waste` O(1), so the DP is O(K * N^2). The largest observed size is always a class.
+- Output: a header with `YM_GENERATED_CLASS_COUNT` and the class sizes, plus a comment with the total waste. The build does not consume it yet; using DP classes at runtime needs a generic size lookup and is a tuning item.
+- `--evaluate` prints, for each trace, the total waste (same formula) for power-of-two classes, the default ymalloc table and the DP classes with the same class count. Session 3 succeeds when DP beats power-of-two on every synthetic trace.
+
+### 13.6 Strategy choice
+
+`ym_optimize --strategies trace...` prints one suggested strategy per class from per-class statistics: share of requests, share of frees done by another thread than the allocating one, and median lifetime in events.
+
+- A class whose cross-thread free share is above 50 % gets C.
+- A class above 8 KiB with less than 0.5 % of the requests gets B.
+- Everything else gets A.
+
+The suggestion is then checked by replaying the trace with and without `--strategies`; a strategy is kept for a class only if the replay is faster. A strategy that never wins any benchmark row or replay is deleted (PLAN 2.9).
