@@ -1209,6 +1209,96 @@ void test_Realloc_PointerFromOtherThread_Works(void)
 	ym_free(resized);
 }
 
+void test_Realloc_GrowPastSmallClasses_MovesToHeadroomRegion(void)
+{
+	// Arrange
+	void* pointer = ym_malloc(4000);
+	TEST_ASSERT_NOT_NULL(pointer);
+	for (size_t index = 0; index < 4000; index++)
+		((unsigned char*)pointer)[index] = (unsigned char)(index & 0xFF);
+
+	// Act
+	void* resized = ym_realloc(pointer, 10000);
+
+	// Assert
+	TEST_ASSERT_NOT_NULL(resized);
+	TEST_ASSERT_EQUAL_INT_MESSAGE(YM_KIND_LARGE,
+		ym_slab_of(ym_segment_of(resized), resized)->strategy, "large strategy");
+	TEST_ASSERT_TRUE_MESSAGE(ym_usable_size(resized) >= YM_SEGMENT_SIZE - ym_os_page_size(),
+		"virtual headroom reserved");
+	for (size_t index = 0; index < 4000; index++)
+		TEST_ASSERT_EQUAL_INT_MESSAGE((int)(index & 0xFF), ((unsigned char*)resized)[index],
+			"previous contents preserved");
+	ym_free(resized);
+}
+
+void test_Realloc_GrowWithinHeadroom_ReturnsSamePointer(void)
+{
+	// Arrange
+	void* pointer = ym_malloc(4000);
+	TEST_ASSERT_NOT_NULL(pointer);
+	void* resized = ym_realloc(pointer, 10000);
+	TEST_ASSERT_NOT_NULL(resized);
+	for (size_t index = 0; index < 4000; index++)
+		((unsigned char*)resized)[index] = (unsigned char)(index & 0xFF);
+
+	// Act
+	void* grown = ym_realloc(resized, 1024 * 1024);
+	TEST_ASSERT_NOT_NULL(grown);
+	void* grown_more = ym_realloc(grown, 3 * 1024 * 1024);
+
+	// Assert
+	TEST_ASSERT_EQUAL_PTR_MESSAGE(resized, grown, "grown in place");
+	for (size_t index = 0; index < 4000; index++)
+		TEST_ASSERT_EQUAL_INT_MESSAGE((int)(index & 0xFF), ((unsigned char*)grown)[index],
+			"contents intact");
+	TEST_ASSERT_EQUAL_PTR_MESSAGE(grown, grown_more, "grown in place again");
+	ym_free(grown_more);
+}
+
+void test_Realloc_GrowBeyondHeadroom_MovesAndKeepsContents(void)
+{
+	// Arrange
+	void* pointer = ym_malloc(4000);
+	TEST_ASSERT_NOT_NULL(pointer);
+	void* resized = ym_realloc(pointer, 10000);
+	TEST_ASSERT_NOT_NULL(resized);
+	resized = ym_realloc(resized, 1024 * 1024);
+	TEST_ASSERT_NOT_NULL(resized);
+	size_t old_usable = ym_usable_size(resized);
+	for (size_t index = 0; index < old_usable; index += 4096)
+		((unsigned char*)resized)[index] = (unsigned char)(index & 0xFF);
+
+	// Act
+	void* moved = ym_realloc(resized, 3 * YM_SEGMENT_SIZE);
+
+	// Assert
+	TEST_ASSERT_NOT_NULL(moved);
+	TEST_ASSERT_NOT_EQUAL_MESSAGE(resized, moved, "block moved");
+	for (size_t index = 0; index < old_usable; index += 4096)
+		TEST_ASSERT_EQUAL_INT_MESSAGE((int)(index & 0xFF), ((unsigned char*)moved)[index],
+			"pattern intact");
+	ym_free(moved);
+}
+
+void test_Realloc_LargeShrink_StaysInPlace(void)
+{
+	// Arrange
+	void* pointer = ym_malloc(4000);
+	TEST_ASSERT_NOT_NULL(pointer);
+	void* resized = ym_realloc(pointer, 10000);
+	TEST_ASSERT_NOT_NULL(resized);
+	resized = ym_realloc(resized, 1024 * 1024);
+	TEST_ASSERT_NOT_NULL(resized);
+
+	// Act
+	void* shrunk = ym_realloc(resized, 300000);
+
+	// Assert
+	TEST_ASSERT_EQUAL_PTR_MESSAGE(resized, shrunk, "large shrink stays in place");
+	ym_free(shrunk);
+}
+
 void test_PosixMemalign_InvalidAlignment_ReturnsEinval(void)
 {
 	// Arrange: a sentinel proves *result stays untouched on failure
@@ -1355,6 +1445,10 @@ void run_ymalloc_tests(void)
 	RUN_TEST(test_Realloc_GrowAcrossSmallMediumAndLarge_PreservesContents);
 	RUN_TEST(test_Realloc_ImpossibleSize_ReturnsNullAndKeepsOriginal);
 	RUN_TEST(test_Realloc_PointerFromOtherThread_Works);
+	RUN_TEST(test_Realloc_GrowPastSmallClasses_MovesToHeadroomRegion);
+	RUN_TEST(test_Realloc_GrowWithinHeadroom_ReturnsSamePointer);
+	RUN_TEST(test_Realloc_GrowBeyondHeadroom_MovesAndKeepsContents);
+	RUN_TEST(test_Realloc_LargeShrink_StaysInPlace);
 	RUN_TEST(test_PosixMemalign_InvalidAlignment_ReturnsEinval);
 	RUN_TEST(test_PosixMemalign_EveryPowerOfTwoUpToOneMebibyte_ReturnsAlignedWritableBlock);
 	RUN_TEST(test_PosixMemalign_SegmentSizedAlignment_ReturnsEnomem);

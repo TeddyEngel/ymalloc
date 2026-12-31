@@ -1,5 +1,6 @@
 #include "large.h"
 
+#include <errno.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -7,6 +8,7 @@
 #include "platform/lock.h"
 #include "platform/os.h"
 #include "ym_common.h"
+#include "ymalloc.h"
 
 /* Large objects (docs/DESIGN.md 12.2). Each large allocation reserves its own
  * segment-aligned region; the header sits in the first page and the user
@@ -85,18 +87,13 @@ static void large_release_list_add(large_release_list_t* list, ym_segment_t* reg
 /* Shared body of ym_large_allocate and ym_large_allocate_zeroed. When the
  * region comes from the large cache, *from_cache is set to a nonzero value;
  * freshly reserved regions are zeroed by the OS and leave it zero. */
-static void* large_allocate(size_t size, int* from_cache)
+/* Serves a large allocation of size bytes from a region of at least
+ * region_size bytes: a cached region within 25 % first, else fresh OS
+ * memory. Sets *from_cache when the region was reused (its memory is not
+ * zeroed). */
+static void* large_allocate_region(size_t size, size_t region_size, int* from_cache)
 {
 	size_t page_size = ym_os_page_size();
-
-	/* Reject size + page_size overflow and the round-up overflow before
-	 * touching the OS. */
-	if (size > SIZE_MAX - page_size)
-		return NULL;
-	size_t with_page = size + page_size;
-	if (with_page > SIZE_MAX - (page_size - 1))
-		return NULL;
-	size_t region_size = ((with_page + page_size - 1) / page_size) * page_size;
 
 	ym_lock_acquire(&large_cache_lock);
 	int cache_index = large_cache_find_fit(region_size);
@@ -140,6 +137,24 @@ static void* large_allocate(size_t size, int* from_cache)
 	if (from_cache != NULL)
 		*from_cache = 0;
 	return (char*)region + page_size;
+}
+
+/* Plain large allocation: the region holds the header page plus size bytes
+ * rounded up to the page size. NULL on overflow. */
+static void* large_allocate(size_t size, int* from_cache)
+{
+	size_t page_size = ym_os_page_size();
+
+	/* Reject size + page_size overflow and the round-up overflow before
+	 * touching the OS. */
+	if (size > SIZE_MAX - page_size)
+		return NULL;
+	size_t with_page = size + page_size;
+	if (with_page > SIZE_MAX - (page_size - 1))
+		return NULL;
+	size_t region_size = ((with_page + page_size - 1) / page_size) * page_size;
+
+	return large_allocate_region(size, region_size, from_cache);
 }
 
 void* ym_large_allocate_aligned(size_t size, size_t alignment)
@@ -201,6 +216,71 @@ void* ym_large_allocate_zeroed(size_t size)
 	if (pointer != NULL && from_cache != 0)
 		memset(pointer, 0, size);
 	return pointer;
+}
+
+void* ym_large_allocate_with_headroom(size_t size)
+{
+	size_t page_size = ym_os_page_size();
+
+	/* Reject size + page_size overflow, the round-up overflow and the
+	 * doubling overflow before touching the OS. */
+	if (size > SIZE_MAX - page_size)
+		return NULL;
+	size_t with_page = size + page_size;
+	if (with_page > SIZE_MAX - (page_size - 1))
+		return NULL;
+	size_t rounded = ((with_page + page_size - 1) / page_size) * page_size;
+	if (rounded > SIZE_MAX / 2)
+		return NULL;
+	size_t region_size = rounded * 2;
+	if (region_size < YM_SEGMENT_SIZE)
+		region_size = YM_SEGMENT_SIZE;
+
+	/* A cached region of a previous headroom allocation fits the same
+	 * request, so reusing it avoids fresh page faults on every buffer. */
+	return large_allocate_region(size, region_size, NULL);
+}
+
+void* ym_large_reallocate(void* pointer, size_t size)
+{
+	ym_segment_t* region = ym_segment_of(pointer);
+	size_t page_size = ym_os_page_size();
+	size_t user_offset = region->large_user_offset;
+
+	/* needed = round_up(size + user_offset, page_size); reject both
+	 * overflow steps before touching anything. */
+	if (size > SIZE_MAX - user_offset)
+	{
+		errno = ENOMEM;
+		return NULL;
+	}
+	size_t with_offset = size + user_offset;
+	if (with_offset > SIZE_MAX - (page_size - 1))
+	{
+		errno = ENOMEM;
+		return NULL;
+	}
+	size_t needed = ((with_offset + page_size - 1) / page_size) * page_size;
+
+	if (needed <= region->large_region_size)
+	{
+		/* The request fits the reserved region: grow or shrink in place. */
+		region->large_requested_size = size;
+		return pointer;
+	}
+
+	void* new_pointer = ym_large_allocate_with_headroom(size);
+	if (new_pointer == NULL)
+	{
+		errno = ENOMEM;
+		return NULL;
+	}
+	size_t old_usable = region->large_region_size - user_offset;
+	memcpy(new_pointer, pointer, (old_usable < size) ? old_usable : size);
+	/* The old region has no heap and the YM_KIND_LARGE strategy byte, so
+	 * ym_free lands in ym_large_free and the region goes to the cache. */
+	ym_free(pointer);
+	return new_pointer;
 }
 
 void ym_large_free(ym_segment_t* region)
