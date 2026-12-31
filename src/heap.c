@@ -639,13 +639,17 @@ void ym_heap_free_remote(ym_heap_t* heap, ym_slab_t* slab, void* pointer)
 		 * (section 12.5.3). */
 		ym_strategy_free(heap, slab, pointer);
 		return;
+	case YM_STRATEGY_C:
+		/* Pool block: hand it to the freeing thread's strategy path
+		 * (section 12.5.4). */
+		ym_strategy_free(heap, slab, pointer);
+		return;
 	case YM_KIND_LARGE:
 		/* Large regions have no heap (owner is NULL), so ym_free's owner
 		 * test fails and the call lands here; release the whole region. */
 		ym_large_free(ym_segment_of_slab(slab));
 		return;
 	default:
-		/* YM_STRATEGY_C lands in the next task. */
 		heap_strategy_unsupported();
 	}
 }

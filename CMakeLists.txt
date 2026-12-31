@@ -126,6 +126,7 @@ ym_add_stress_test(stress_notify_bounce)
 ym_add_stress_test(stress_large_cache)
 ym_add_stress_test(stress_slab_pool)
 ym_add_stress_test(stress_strategy_b)
+ym_add_stress_test(stress_strategy_c)
 
 add_executable(ym_bench
   benchmarks/ym_bench.c
