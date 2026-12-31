@@ -2,6 +2,7 @@
 
 void run_slab_tests(void);
 void run_slab_cache_tests(void);
+void run_os_tests(void);
 void run_bench_statistics_tests(void);
 void run_bench_random_tests(void);
 void run_bench_allocator_tests(void);
@@ -23,6 +24,7 @@ int main(void)
 
 	run_slab_tests();
 	run_slab_cache_tests();
+	run_os_tests();
 	run_bench_statistics_tests();
 	run_bench_random_tests();
 	run_bench_allocator_tests();
