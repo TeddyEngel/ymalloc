@@ -12,7 +12,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define THREAD_COUNT 16
+#define DEFAULT_THREAD_COUNT 16
+#define MAX_THREAD_COUNT 64
 #define SLOT_COUNT 2048
 
 /* Ops per thread; multiplied by argv[1] scale factor. TSan builds divide by 10
@@ -189,16 +190,28 @@ static void* threadMain(void* argument)
 
 int main(int argc, char** argv)
 {
+    uint32_t threadCount = DEFAULT_THREAD_COUNT;
     if (argc > 1)
     {
         char* end = NULL;
         long scale = strtol(argv[1], &end, 10);
         if (end == NULL || *end != '\0' || scale < 1)
         {
-            fprintf(stderr, "usage: %s [scale]\n", argv[0]);
+            fprintf(stderr, "usage: %s [scale] [threadCount]\n", argv[0]);
             return 1;
         }
         g_opsPerThread = 2000000 * scale;
+    }
+    if (argc > 2)
+    {
+        char* end = NULL;
+        long count = strtol(argv[2], &end, 10);
+        if (end == NULL || *end != '\0' || count < 1 || count > MAX_THREAD_COUNT)
+        {
+            fprintf(stderr, "usage: %s [scale] [threadCount 1-%d]\n", argv[0], MAX_THREAD_COUNT);
+            return 1;
+        }
+        threadCount = (uint32_t)count;
     }
 
 #if defined(__has_feature)
@@ -207,9 +220,14 @@ int main(int argc, char** argv)
 #endif
 #endif
 
-    ThreadState states[THREAD_COUNT];
-    pthread_t threads[THREAD_COUNT];
-    for (uint32_t i = 0; i < THREAD_COUNT; i++)
+    ThreadState* states = calloc(threadCount, sizeof(*states));
+    pthread_t* threads = calloc(threadCount, sizeof(*threads));
+    if (states == NULL || threads == NULL)
+    {
+        fprintf(stderr, "stress_malloc_threads: allocation failed\n");
+        return 1;
+    }
+    for (uint32_t i = 0; i < threadCount; i++)
     {
         states[i].index = i;
         states[i].randomState = (uint64_t)(i + 1) * 0x9E3779B97F4A7C15ULL + 0xD1B54A32D192ED03ULL;
@@ -222,7 +240,7 @@ int main(int argc, char** argv)
     }
 
     long totalOps = 0;
-    for (uint32_t i = 0; i < THREAD_COUNT; i++)
+    for (uint32_t i = 0; i < threadCount; i++)
     {
         pthread_join(threads[i], NULL);
         totalOps += g_opsPerThread;
@@ -231,5 +249,7 @@ int main(int argc, char** argv)
     }
 
     printf("stress_malloc_threads: OK %ld ops\n", totalOps);
+    free(states);
+    free(threads);
     return 0;
 }
