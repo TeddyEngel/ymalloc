@@ -75,4 +75,39 @@ YM_INLINE int ym_slab_is_fully_carved(const ym_slab_t* slab)
 	return slab->capacity == slab->reserved;
 }
 
+/* Remote free path (docs/DESIGN.md sections 6.1 and 6.3). Any thread may
+ * call ym_slab_remote_push; the rest are owner-thread only unless noted. */
+
+/* Pushes the chain first..last (count blocks, already linked through
+ * link_offset; last's link is overwritten) onto slab->remote_free with one
+ * CAS loop (6.1). Returns 1 when the caller must notify the owner (the state
+ * was WATCH, now BUSY), else 0. count is used only by the asserts. */
+int ym_slab_remote_push(ym_slab_t* slab, ym_block_t* first, ym_block_t* last, uint32_t count);
+
+/* Any thread, only after ym_slab_remote_push returned 1 and the slab was
+ * pushed onto the owner's notified list: CAS loop changing the state bits
+ * from BUSY to NONE while keeping the pointer bits (6.3 step 3). */
+void ym_slab_finish_notify(ym_slab_t* slab);
+
+/* Owner only (6.4 steps 1-2): takes the whole remote_free chain with a CAS,
+ * appends it to local_free, subtracts the block count from used and returns
+ * the count. The state bits are kept. */
+uint32_t ym_slab_collect_remote(ym_slab_t* slab);
+
+/* Owner only: full collect, ym_slab_collect_remote then
+ * ym_slab_collect_local. Returns 1 if free is non-empty afterwards. */
+int ym_slab_collect(ym_slab_t* slab);
+
+/* Owner only: moves the slab to its full list by CASing remote_free from
+ * exactly YM_NOTIFY_NONE (no pointer, state NONE) to YM_NOTIFY_WATCH (6.3).
+ * Returns 1 on success, 0 when blocks are pending or the state is not NONE. */
+int ym_slab_try_watch(ym_slab_t* slab);
+
+/* Owner only: when the state is WATCH, CAS it to NONE keeping the pointer
+ * bits; BUSY and NONE are left alone (6.3). */
+void ym_slab_unwatch(ym_slab_t* slab);
+
+/* Any thread: the current notify state bits of remote_free (6.3). */
+uintptr_t ym_slab_notify_state(const ym_slab_t* slab);
+
 #endif

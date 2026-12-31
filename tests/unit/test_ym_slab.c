@@ -437,6 +437,397 @@ void test_SlabPopAll_EveryBlockDistinct(void)
 	ym_segment_destroy(segment);
 }
 
+/* Remote free and notify-state operations (docs/DESIGN.md sections 6.1, 6.3
+ * and 6.4). Every test takes a slab from a fresh segment with the dummy heap
+ * and destroys the segment at the end. */
+
+/* Carves the whole slab and pops every block into objects, returning the
+ * number popped. The slab is left fully carved with empty free lists. */
+static uint32_t fixture_carve_and_pop_all(ym_slab_t* slab, void** objects)
+{
+	uint32_t popped_count = 0;
+	while (ym_slab_carve(slab, NULL, 0) > 0)
+	{
+		void* object;
+		while ((object = ym_slab_pop(slab)) != NULL)
+			objects[popped_count++] = object;
+	}
+	return popped_count;
+}
+
+/* Carves the slab and pops exactly requested_count blocks into objects.
+ * The remaining carved blocks stay on the free list. */
+static void fixture_carve_and_pop(ym_slab_t* slab, void** objects, uint32_t requested_count)
+{
+	uint32_t popped_count = 0;
+	while (popped_count < requested_count)
+	{
+		void* object = ym_slab_pop(slab);
+		if (object == NULL)
+		{
+			TEST_ASSERT_TRUE(ym_slab_carve(slab, NULL, 0) > 0);
+			continue;
+		}
+		objects[popped_count++] = object;
+	}
+}
+
+/* Links block_indices[0] through block_indices[count - 1] into one chain
+ * through link_offset and returns the first and last blocks. */
+static ym_block_t* fixture_link_chain(const ym_slab_t* slab, void** objects, uint32_t count, ym_block_t** first_out, ym_block_t** last_out)
+{
+	ym_block_t* first = (ym_block_t*)objects[0];
+	ym_block_t* last = first;
+	for (uint32_t index = 1; index < count; index++)
+	{
+		ym_block_t* next = (ym_block_t*)objects[index];
+		ym_block_set_next(slab, last, next);
+		last = next;
+	}
+	ym_block_set_next(slab, last, NULL);
+	*first_out = first;
+	*last_out = last;
+	return first;
+}
+
+void test_RemotePush_SingleBlock_CollectRemoteReturnsItAndDecrementsUsed(void)
+{
+	// Arrange
+	ym_segment_t* segment = NULL;
+	ym_slab_t* slab = fixture_take_slab(&segment);
+	TEST_ASSERT_NOT_NULL(segment);
+	ym_slab_initialize(slab, segment, dummy_heap, 16, 0, 0, YM_STRATEGY_A);
+	ym_slab_carve(slab, NULL, 0);
+
+	void* objects[4];
+	fixture_carve_and_pop(slab, objects, 1);
+	void* object = objects[0];
+	TEST_ASSERT_EQUAL_UINT(1, slab->used);
+
+	// Act: push the single block back through the remote path.
+	ym_block_set_next(slab, (ym_block_t*)object, NULL);
+	int must_notify = ym_slab_remote_push(slab, (ym_block_t*)object, (ym_block_t*)object, 1);
+
+	// Assert: the push does not touch used, the collect does.
+	TEST_ASSERT_EQUAL_INT(0, must_notify); /* the state was NONE */
+	TEST_ASSERT_EQUAL_UINT(1, slab->used);
+
+	uint32_t collected = ym_slab_collect_remote(slab);
+	TEST_ASSERT_EQUAL_UINT(1, collected);
+	TEST_ASSERT_EQUAL_UINT(0, slab->used);
+	TEST_ASSERT_EQUAL_PTR(object, slab->local_free);
+	TEST_ASSERT_NULL(ym_block_next(slab, slab->local_free));
+
+	ym_segment_destroy(segment);
+}
+
+void test_RemotePush_ChainOfThree_CollectRemoteReturnsThree(void)
+{
+	// Arrange
+	ym_segment_t* segment = NULL;
+	ym_slab_t* slab = fixture_take_slab(&segment);
+	TEST_ASSERT_NOT_NULL(segment);
+	ym_slab_initialize(slab, segment, dummy_heap, 16, 0, 0, YM_STRATEGY_A);
+	ym_slab_carve(slab, NULL, 0);
+
+	void* objects[4];
+	fixture_carve_and_pop(slab, objects, 3);
+	TEST_ASSERT_EQUAL_UINT(3, slab->used);
+
+	ym_block_t* first = NULL;
+	ym_block_t* last = NULL;
+	fixture_link_chain(slab, objects, 3, &first, &last);
+
+	// Act
+	int must_notify = ym_slab_remote_push(slab, first, last, 3);
+
+	// Assert
+	TEST_ASSERT_EQUAL_INT(0, must_notify);
+
+	uint32_t collected = ym_slab_collect_remote(slab);
+	TEST_ASSERT_EQUAL_UINT(3, collected);
+	TEST_ASSERT_EQUAL_UINT(0, slab->used);
+	TEST_ASSERT_EQUAL_PTR(first, slab->local_free);
+	TEST_ASSERT_EQUAL_PTR(ym_block_next(slab, first), objects[1]);
+	TEST_ASSERT_EQUAL_PTR(ym_block_next(slab, (ym_block_t*)objects[1]), objects[2]);
+	TEST_ASSERT_NULL(ym_block_next(slab, (ym_block_t*)objects[2]));
+
+	ym_segment_destroy(segment);
+}
+
+void test_RemotePush_TwoPushes_CollectRemoteReturnsBoth(void)
+{
+	// Arrange
+	ym_segment_t* segment = NULL;
+	ym_slab_t* slab = fixture_take_slab(&segment);
+	TEST_ASSERT_NOT_NULL(segment);
+	ym_slab_initialize(slab, segment, dummy_heap, 16, 0, 0, YM_STRATEGY_A);
+	ym_slab_carve(slab, NULL, 0);
+
+	void* objects[6];
+	fixture_carve_and_pop(slab, objects, 5);
+	TEST_ASSERT_EQUAL_UINT(5, slab->used);
+
+	ym_block_t* first_small = NULL;
+	ym_block_t* last_small = NULL;
+	fixture_link_chain(slab, objects, 2, &first_small, &last_small);
+	ym_block_t* first_big = NULL;
+	ym_block_t* last_big = NULL;
+
+	// Act: two separate pushes; the second prepend lands on top of the first.
+	TEST_ASSERT_EQUAL_INT(0, ym_slab_remote_push(slab, first_small, last_small, 2));
+
+	void* big_objects[4];
+	memcpy(big_objects, objects + 2, 3 * sizeof(void*));
+	fixture_link_chain(slab, big_objects, 3, &first_big, &last_big);
+	TEST_ASSERT_EQUAL_INT(0, ym_slab_remote_push(slab, first_big, last_big, 3));
+
+	uint32_t collected = ym_slab_collect_remote(slab);
+
+	// Assert: both chains come back, newest first.
+	TEST_ASSERT_EQUAL_UINT(5, collected);
+	TEST_ASSERT_EQUAL_UINT(0, slab->used);
+	TEST_ASSERT_EQUAL_PTR(first_big, slab->local_free);
+	TEST_ASSERT_EQUAL_PTR(ym_block_next(slab, slab->local_free), objects[3]);
+	TEST_ASSERT_EQUAL_PTR(ym_block_next(slab, (ym_block_t*)objects[3]), objects[4]);
+	TEST_ASSERT_EQUAL_PTR(ym_block_next(slab, (ym_block_t*)objects[4]), objects[0]);
+	TEST_ASSERT_EQUAL_PTR(ym_block_next(slab, (ym_block_t*)objects[0]), objects[1]);
+	TEST_ASSERT_NULL(ym_block_next(slab, (ym_block_t*)objects[1]));
+
+	ym_segment_destroy(segment);
+}
+
+void test_RemotePush_StateNone_ReturnsZero(void)
+{
+	// Arrange
+	ym_segment_t* segment = NULL;
+	ym_slab_t* slab = fixture_take_slab(&segment);
+	TEST_ASSERT_NOT_NULL(segment);
+	ym_slab_initialize(slab, segment, dummy_heap, 16, 0, 0, YM_STRATEGY_A);
+	ym_slab_carve(slab, NULL, 0);
+
+	void* objects[2];
+	fixture_carve_and_pop(slab, objects, 1);
+	ym_block_set_next(slab, (ym_block_t*)objects[0], NULL);
+
+	// Act
+	int must_notify = ym_slab_remote_push(slab, (ym_block_t*)objects[0], (ym_block_t*)objects[0], 1);
+
+	// Assert
+	TEST_ASSERT_EQUAL_INT(0, must_notify);
+	TEST_ASSERT_EQUAL_UINT(YM_NOTIFY_NONE, ym_slab_notify_state(slab));
+
+	ym_segment_destroy(segment);
+}
+
+void test_TryWatch_EmptyRemote_ReturnsOneAndStateIsWatch(void)
+{
+	// Arrange
+	ym_segment_t* segment = NULL;
+	ym_slab_t* slab = fixture_take_slab(&segment);
+	TEST_ASSERT_NOT_NULL(segment);
+	ym_slab_initialize(slab, segment, dummy_heap, 16, 0, 0, YM_STRATEGY_A);
+
+	// Act
+	int watched = ym_slab_try_watch(slab);
+
+	// Assert
+	TEST_ASSERT_EQUAL_INT(1, watched);
+	TEST_ASSERT_EQUAL_UINT(YM_NOTIFY_WATCH, ym_slab_notify_state(slab));
+
+	ym_segment_destroy(segment);
+}
+
+void test_TryWatch_PendingBlocks_ReturnsZero(void)
+{
+	// Arrange
+	ym_segment_t* segment = NULL;
+	ym_slab_t* slab = fixture_take_slab(&segment);
+	TEST_ASSERT_NOT_NULL(segment);
+	ym_slab_initialize(slab, segment, dummy_heap, 16, 0, 0, YM_STRATEGY_A);
+	ym_slab_carve(slab, NULL, 0);
+
+	void* objects[2];
+	fixture_carve_and_pop(slab, objects, 1);
+	ym_block_set_next(slab, (ym_block_t*)objects[0], NULL);
+	TEST_ASSERT_EQUAL_INT(0, ym_slab_remote_push(slab, (ym_block_t*)objects[0], (ym_block_t*)objects[0], 1));
+
+	// Act
+	int watched = ym_slab_try_watch(slab);
+
+	// Assert
+	TEST_ASSERT_EQUAL_INT(0, watched);
+	TEST_ASSERT_EQUAL_UINT(YM_NOTIFY_NONE, ym_slab_notify_state(slab));
+
+	ym_segment_destroy(segment);
+}
+
+void test_RemotePush_WhileWatched_ReturnsOneAndStateBusy(void)
+{
+	// Arrange
+	ym_segment_t* segment = NULL;
+	ym_slab_t* slab = fixture_take_slab(&segment);
+	TEST_ASSERT_NOT_NULL(segment);
+	ym_slab_initialize(slab, segment, dummy_heap, 16, 0, 0, YM_STRATEGY_A);
+	ym_slab_carve(slab, NULL, 0);
+	TEST_ASSERT_EQUAL_INT(1, ym_slab_try_watch(slab));
+
+	void* objects[2];
+	fixture_carve_and_pop(slab, objects, 1);
+	ym_block_set_next(slab, (ym_block_t*)objects[0], NULL);
+
+	// Act
+	int must_notify = ym_slab_remote_push(slab, (ym_block_t*)objects[0], (ym_block_t*)objects[0], 1);
+
+	// Assert
+	TEST_ASSERT_EQUAL_INT(1, must_notify);
+	TEST_ASSERT_EQUAL_UINT(YM_NOTIFY_BUSY, ym_slab_notify_state(slab));
+
+	ym_segment_destroy(segment);
+}
+
+void test_FinishNotify_AfterBusy_StateNoneAndBlocksKept(void)
+{
+	// Arrange
+	ym_segment_t* segment = NULL;
+	ym_slab_t* slab = fixture_take_slab(&segment);
+	TEST_ASSERT_NOT_NULL(segment);
+	ym_slab_initialize(slab, segment, dummy_heap, 16, 0, 0, YM_STRATEGY_A);
+	ym_slab_carve(slab, NULL, 0);
+	TEST_ASSERT_EQUAL_INT(1, ym_slab_try_watch(slab));
+
+	void* objects[2];
+	fixture_carve_and_pop(slab, objects, 1);
+	ym_block_set_next(slab, (ym_block_t*)objects[0], NULL);
+	TEST_ASSERT_EQUAL_INT(1, ym_slab_remote_push(slab, (ym_block_t*)objects[0], (ym_block_t*)objects[0], 1));
+	TEST_ASSERT_EQUAL_UINT(YM_NOTIFY_BUSY, ym_slab_notify_state(slab));
+
+	// Act
+	ym_slab_finish_notify(slab);
+
+	// Assert: the state is NONE again and the pushed block survived.
+	TEST_ASSERT_EQUAL_UINT(YM_NOTIFY_NONE, ym_slab_notify_state(slab));
+	TEST_ASSERT_EQUAL_UINT(1, ym_slab_collect_remote(slab));
+	TEST_ASSERT_EQUAL_PTR(objects[0], slab->local_free);
+
+	ym_segment_destroy(segment);
+}
+
+void test_Unwatch_WhenWatched_StateNone(void)
+{
+	// Arrange
+	ym_segment_t* segment = NULL;
+	ym_slab_t* slab = fixture_take_slab(&segment);
+	TEST_ASSERT_NOT_NULL(segment);
+	ym_slab_initialize(slab, segment, dummy_heap, 16, 0, 0, YM_STRATEGY_A);
+	TEST_ASSERT_EQUAL_INT(1, ym_slab_try_watch(slab));
+
+	// Act
+	ym_slab_unwatch(slab);
+
+	// Assert
+	TEST_ASSERT_EQUAL_UINT(YM_NOTIFY_NONE, ym_slab_notify_state(slab));
+	TEST_ASSERT_EQUAL_UINT64(0, ym_atomic_load_relaxed(&slab->remote_free));
+
+	ym_segment_destroy(segment);
+}
+
+void test_Unwatch_WhenBusy_LeavesBusy(void)
+{
+	// Arrange
+	ym_segment_t* segment = NULL;
+	ym_slab_t* slab = fixture_take_slab(&segment);
+	TEST_ASSERT_NOT_NULL(segment);
+	ym_slab_initialize(slab, segment, dummy_heap, 16, 0, 0, YM_STRATEGY_A);
+	ym_slab_carve(slab, NULL, 0);
+	TEST_ASSERT_EQUAL_INT(1, ym_slab_try_watch(slab));
+
+	void* objects[2];
+	fixture_carve_and_pop(slab, objects, 1);
+	ym_block_set_next(slab, (ym_block_t*)objects[0], NULL);
+	TEST_ASSERT_EQUAL_INT(1, ym_slab_remote_push(slab, (ym_block_t*)objects[0], (ym_block_t*)objects[0], 1));
+	TEST_ASSERT_EQUAL_UINT(YM_NOTIFY_BUSY, ym_slab_notify_state(slab));
+
+	// Act
+	ym_slab_unwatch(slab);
+
+	// Assert
+	TEST_ASSERT_EQUAL_UINT(YM_NOTIFY_BUSY, ym_slab_notify_state(slab));
+
+	ym_segment_destroy(segment);
+}
+
+void test_CollectRemote_KeepsStateBits(void)
+{
+	// Arrange
+	ym_segment_t* segment = NULL;
+	ym_slab_t* slab = fixture_take_slab(&segment);
+	TEST_ASSERT_NOT_NULL(segment);
+	ym_slab_initialize(slab, segment, dummy_heap, 16, 0, 0, YM_STRATEGY_A);
+	ym_slab_carve(slab, NULL, 0);
+	TEST_ASSERT_EQUAL_INT(1, ym_slab_try_watch(slab));
+
+	void* objects[2];
+	fixture_carve_and_pop(slab, objects, 1);
+	ym_block_set_next(slab, (ym_block_t*)objects[0], NULL);
+	TEST_ASSERT_EQUAL_INT(1, ym_slab_remote_push(slab, (ym_block_t*)objects[0], (ym_block_t*)objects[0], 1));
+	TEST_ASSERT_EQUAL_UINT(YM_NOTIFY_BUSY, ym_slab_notify_state(slab));
+
+	// Act
+	uint32_t collected = ym_slab_collect_remote(slab);
+
+	// Assert: the collect takes the blocks but keeps the BUSY state.
+	TEST_ASSERT_EQUAL_UINT(1, collected);
+	TEST_ASSERT_EQUAL_UINT(YM_NOTIFY_BUSY, ym_slab_notify_state(slab));
+
+	ym_segment_destroy(segment);
+}
+
+void test_Collect_RemoteAndLocal_FreeListHasAll(void)
+{
+	// Arrange: free list empty, two blocks remote, one block local.
+	ym_segment_t* segment = NULL;
+	ym_slab_t* slab = fixture_take_slab(&segment);
+	TEST_ASSERT_NOT_NULL(segment);
+	ym_slab_initialize(slab, segment, dummy_heap, 16, 0, 0, YM_STRATEGY_A);
+
+	void* objects[YM_SLAB_SIZE / 16];
+	uint32_t popped_count = fixture_carve_and_pop_all(slab, objects);
+	TEST_ASSERT_EQUAL_UINT(YM_SLAB_SIZE / 16, popped_count);
+	TEST_ASSERT_NULL(slab->free);
+	TEST_ASSERT_NULL(slab->local_free);
+
+	ym_slab_push_local(slab, objects[0]);
+
+	ym_block_t* first = NULL;
+	ym_block_t* last = NULL;
+	fixture_link_chain(slab, objects + 1, 2, &first, &last);
+	TEST_ASSERT_EQUAL_INT(0, ym_slab_remote_push(slab, first, last, 2));
+
+	// Act
+	int has_free = ym_slab_collect(slab);
+
+	// Assert
+	TEST_ASSERT_EQUAL_INT(1, has_free);
+	TEST_ASSERT_NOT_NULL(slab->free);
+	TEST_ASSERT_NULL(slab->local_free);
+
+	void* seen[3];
+	uint32_t popped = 0;
+	void* object;
+	while ((object = ym_slab_pop(slab)) != NULL && popped < 3)
+		seen[popped++] = object;
+	TEST_ASSERT_EQUAL_UINT(3, popped);
+	TEST_ASSERT_NULL(slab->free);
+
+	/* The remote chain was appended after the local block: obj1, obj2, obj0. */
+	TEST_ASSERT_EQUAL_PTR(objects[1], seen[0]);
+	TEST_ASSERT_EQUAL_PTR(objects[2], seen[1]);
+	TEST_ASSERT_EQUAL_PTR(objects[0], seen[2]);
+
+	ym_segment_destroy(segment);
+}
+
 void run_ym_slab_tests(void)
 {
 	RUN_TEST(test_SlabInitialize_SixtyFourByteObjects_ReservesSlabSizeDividedBySize);
@@ -452,4 +843,16 @@ void run_ym_slab_tests(void)
 	RUN_TEST(test_BlockNext_WithLinkOffset_DoesNotTouchFirstBytes);
 	RUN_TEST(test_SlabRefill_EmptyAndFullyCarved_ReturnsZero);
 	RUN_TEST(test_SlabPopAll_EveryBlockDistinct);
+	RUN_TEST(test_RemotePush_SingleBlock_CollectRemoteReturnsItAndDecrementsUsed);
+	RUN_TEST(test_RemotePush_ChainOfThree_CollectRemoteReturnsThree);
+	RUN_TEST(test_RemotePush_TwoPushes_CollectRemoteReturnsBoth);
+	RUN_TEST(test_RemotePush_StateNone_ReturnsZero);
+	RUN_TEST(test_TryWatch_EmptyRemote_ReturnsOneAndStateIsWatch);
+	RUN_TEST(test_TryWatch_PendingBlocks_ReturnsZero);
+	RUN_TEST(test_RemotePush_WhileWatched_ReturnsOneAndStateBusy);
+	RUN_TEST(test_FinishNotify_AfterBusy_StateNoneAndBlocksKept);
+	RUN_TEST(test_Unwatch_WhenWatched_StateNone);
+	RUN_TEST(test_Unwatch_WhenBusy_LeavesBusy);
+	RUN_TEST(test_CollectRemote_KeepsStateBits);
+	RUN_TEST(test_Collect_RemoteAndLocal_FreeListHasAll);
 }
