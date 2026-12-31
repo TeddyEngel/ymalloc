@@ -1,0 +1,156 @@
+#include "unity/unity.h"
+
+#include "size_class.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+void test_SizeClassSizes_Table_IsStrictlyIncreasing(void)
+{
+	// Arrange
+	const size_t class_count = YM_SMALL_CLASS_COUNT;
+
+	// Act and Assert
+	for (size_t index = 1; index < class_count; index++)
+		TEST_ASSERT_TRUE(ym_size_class_sizes[index] > ym_size_class_sizes[index - 1]);
+}
+
+void test_SizeClassSizes_FromSixteenUp_AreMultiplesOfSixteen(void)
+{
+	// Arrange
+	/* Class 0 is 8 bytes. Every class from index 1 (16 bytes) up must be a
+	 * multiple of 16 so pointers for requests of 9 bytes or more are
+	 * 16-byte aligned. */
+
+	// Act and Assert
+	for (size_t index = 1; index < YM_SMALL_CLASS_COUNT; index++)
+		TEST_ASSERT_EQUAL_UINT(0, (unsigned)(ym_size_class_sizes[index] % 16));
+}
+
+void test_SizeClassOf_Zero_ReturnsSmallestClass(void)
+{
+	// Arrange
+	const size_t size = 0;
+
+	// Act
+	unsigned class_index = ym_size_class_of(size);
+
+	// Assert
+	TEST_ASSERT_EQUAL_UINT(0, class_index);
+	TEST_ASSERT_EQUAL_UINT64((uint64_t)8, (uint64_t)ym_size_class_size(class_index));
+}
+
+void test_SizeClassOf_EverySizeUpToMaximum_ReturnsSmallestFittingClass(void)
+{
+	// Arrange
+	/* For every size the class must fit the request, and no smaller class
+	 * may fit it. */
+
+	// Act and Assert
+	for (size_t size = 1; size <= YM_SMALL_SIZE_MAXIMUM; size++)
+	{
+		unsigned class_index = ym_size_class_of(size);
+		TEST_ASSERT_TRUE(class_index < YM_SMALL_CLASS_COUNT);
+		TEST_ASSERT_TRUE(ym_size_class_size(class_index) >= size);
+		if (class_index > 0)
+			TEST_ASSERT_TRUE(ym_size_class_size(class_index - 1) < size);
+	}
+}
+
+void test_SizeClassOf_ExactClassSizes_ReturnTheirOwnClass(void)
+{
+	// Arrange
+	const size_t class_count = YM_SMALL_CLASS_COUNT;
+
+	// Act and Assert
+	for (size_t index = 0; index < class_count; index++)
+	{
+		size_t class_size = ym_size_class_size(index);
+		TEST_ASSERT_EQUAL_UINT((unsigned)index, ym_size_class_of(class_size));
+	}
+}
+
+void test_SizeClassOf_OneAboveClassSize_ReturnsNextClass(void)
+{
+	// Arrange
+	/* The last class is skipped: one byte above 8192 is above the small
+	 * maximum and has no class. */
+	const size_t class_count = YM_SMALL_CLASS_COUNT;
+
+	// Act and Assert
+	for (size_t index = 0; index < class_count - 1; index++)
+	{
+		size_t class_size = ym_size_class_size(index);
+		TEST_ASSERT_EQUAL_UINT((unsigned)index + 1, ym_size_class_of(class_size + 1));
+	}
+}
+
+void test_SizeClassOfLarge_Boundaries_MatchTable(void)
+{
+	// Arrange
+	const struct
+	{
+		size_t size;
+		unsigned class_index;
+		size_t class_size;
+	} boundaries[] = {
+		{ 1025, 21, 1280 },
+		{ 1280, 21, 1280 },
+		{ 1281, 22, 1536 },
+		{ 2048, 24, 2048 },
+		{ 2049, 25, 2560 },
+		{ 8192, 32, 8192 },
+	};
+	const size_t boundary_count = sizeof(boundaries) / sizeof(boundaries[0]);
+
+	// Act and Assert
+	for (size_t index = 0; index < boundary_count; index++)
+	{
+		TEST_ASSERT_EQUAL_UINT(boundaries[index].class_index, ym_size_class_of_large(boundaries[index].size));
+		TEST_ASSERT_EQUAL_UINT(boundaries[index].class_index, ym_size_class_of(boundaries[index].size));
+		TEST_ASSERT_EQUAL_UINT64((uint64_t)boundaries[index].class_size, (uint64_t)ym_size_class_size(boundaries[index].class_index));
+	}
+}
+
+void test_SizeClassOf_SizesAboveEight_ReturnSixteenByteAlignedClassSize(void)
+{
+	// Arrange
+	/* Every request of 9 bytes or more lands in a class of 16 bytes or more,
+	 * and every such class is a multiple of 16. */
+
+	// Act and Assert
+	for (size_t size = 9; size <= YM_SMALL_SIZE_MAXIMUM; size++)
+	{
+		unsigned class_index = ym_size_class_of(size);
+		TEST_ASSERT_EQUAL_UINT(0, (unsigned)(ym_size_class_size(class_index) % 16));
+	}
+}
+
+void test_SizeClassWaste_AboveSixtyFour_IsAtMostTwentyFivePercent(void)
+{
+	// Arrange
+	/* Exhaustively verified against the table: the worst case is size 4097,
+	 * which wastes 1023 of the 5120 byte class (24.97 %). waste * 4 < size
+	 * holds for every size from 65 to 8192. */
+
+	// Act and Assert
+	for (size_t size = 65; size <= YM_SMALL_SIZE_MAXIMUM; size++)
+	{
+		size_t class_size = ym_size_class_size(ym_size_class_of(size));
+		size_t waste = class_size - size;
+		TEST_ASSERT_TRUE(waste * 4 < size);
+	}
+}
+
+void run_size_class_tests(void)
+{
+	RUN_TEST(test_SizeClassSizes_Table_IsStrictlyIncreasing);
+	RUN_TEST(test_SizeClassSizes_FromSixteenUp_AreMultiplesOfSixteen);
+	RUN_TEST(test_SizeClassOf_Zero_ReturnsSmallestClass);
+	RUN_TEST(test_SizeClassOf_EverySizeUpToMaximum_ReturnsSmallestFittingClass);
+	RUN_TEST(test_SizeClassOf_ExactClassSizes_ReturnTheirOwnClass);
+	RUN_TEST(test_SizeClassOf_OneAboveClassSize_ReturnsNextClass);
+	RUN_TEST(test_SizeClassOfLarge_Boundaries_MatchTable);
+	RUN_TEST(test_SizeClassOf_SizesAboveEight_ReturnSixteenByteAlignedClassSize);
+	RUN_TEST(test_SizeClassWaste_AboveSixtyFour_IsAtMostTwentyFivePercent);
+}
