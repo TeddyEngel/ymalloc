@@ -54,6 +54,7 @@ set(YM_SOURCES
   src/ym_slab.c
   src/heap.c
   src/ymalloc.c
+  src/trace.c
   src/platform/os.c
   src/platform/lock.c
   src/platform/thread.c
@@ -62,6 +63,13 @@ set(YM_SOURCES
 add_library(ymalloc_core STATIC ${YM_SOURCES})
 target_include_directories(ymalloc_core PUBLIC include PRIVATE src)
 target_link_libraries(ymalloc_core PUBLIC Threads::Threads)
+
+# Same sources with the trace recorder compiled in; the integration test
+# links this one and nothing else (docs/DESIGN.md 13.2).
+add_library(ymalloc_core_trace STATIC ${YM_SOURCES})
+target_include_directories(ymalloc_core_trace PUBLIC include PRIVATE src)
+target_compile_definitions(ymalloc_core_trace PRIVATE YM_TRACE=1)
+target_link_libraries(ymalloc_core_trace PUBLIC Threads::Threads)
 
 enable_testing()
 
@@ -92,6 +100,7 @@ add_executable(test_all
   tests/unit/test_os.c
   tests/unit/test_lock.c
   tests/unit/test_thread.c
+  tests/unit/test_trace.c
   tests/unit/test_bench_statistics.c
   tests/unit/test_bench_random.c
   tests/unit/test_bench_allocator.c
@@ -131,6 +140,12 @@ ym_add_stress_test(stress_large_cache)
 ym_add_stress_test(stress_slab_pool)
 ym_add_stress_test(stress_strategy_b)
 ym_add_stress_test(stress_strategy_c)
+
+add_executable(trace_integration tests/stress/trace_integration.c)
+target_include_directories(trace_integration PRIVATE tests src)
+target_link_libraries(trace_integration PRIVATE ymalloc_core_trace)
+add_test(NAME trace_integration COMMAND trace_integration)
+set_tests_properties(trace_integration PROPERTIES LABELS stress TIMEOUT 600)
 
 add_executable(ym_bench
   benchmarks/ym_bench.c

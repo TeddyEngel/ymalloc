@@ -17,6 +17,9 @@
 #include "segment.h"
 #include "size_class.h"
 #include "strategy.h"
+#if YM_TRACE
+#include "trace.h"
+#endif
 #include "ym_slab.h"
 
 /* Heap data structures and owner-thread helpers (docs/DESIGN.md section 4).
@@ -140,6 +143,18 @@ ym_heap_t* ym_heap_create(void)
 
 	ym_atomic_fetch_add_relaxed(&heap_created_count, 1); /* relaxed: test counter, no ordering needed */
 
+#if YM_TRACE
+	/* The trace buffer's records live in their own page-aligned
+	 * reservation so the heap itself stays one allocation (13.2). */
+	heap->trace.records = ym_trace_buffer_reserve();
+	heap->trace.capacity = YM_TRACE_BUFFER_RECORDS;
+	if (heap->trace.records == NULL)
+	{
+		ym_os_release(heap, heap_memory_size());
+		return NULL;
+	}
+#endif
+
 	/* The platform layer returns zeroed memory; only the direct table
 	 * needs filling (4.1). */
 	for (unsigned index = 0; index < YM_DIRECT_COUNT; index++)
@@ -162,6 +177,14 @@ void ym_heap_destroy_for_tests(ym_heap_t* heap)
 		ym_segment_destroy(segment);
 		segment = next_segment;
 	}
+
+#if YM_TRACE
+	if (heap->trace.records != NULL)
+	{
+		ym_os_release(heap->trace.records, ym_trace_buffer_allocation_size());
+		heap->trace.records = NULL;
+	}
+#endif
 
 	ym_os_release(heap, heap_memory_size());
 }
@@ -359,6 +382,14 @@ ym_heap_t* ym_heap_bind(void)
 	if (heap == NULL)
 		return NULL;
 
+#if YM_TRACE
+	/* A pooled heap was flushed at its owner's exit; start the new
+	 * owner's trace buffer fresh so its records get a new thread
+	 * number (docs/DESIGN.md 13.2). */
+	heap->trace.count = 0;
+	heap->trace.thread = 0;
+#endif
+
 	ym_thread_slot_set(heap);
 	return heap;
 }
@@ -404,6 +435,12 @@ static void heap_thread_exit(void* value)
 	ym_heap_t* heap = (ym_heap_t*)value;
 	if (heap == NULL || heap == &ym_empty_heap)
 		return;
+
+#if YM_TRACE
+	/* The heap may go back to the pool; its trace records must reach the
+	 * file before another thread binds it (docs/DESIGN.md 13.2). */
+	ym_trace_buffer_flush(&heap->trace, ym_trace_file_descriptor());
+#endif
 
 	ym_heap_flush_remote(heap);
 	ym_heap_drain_notified(heap);

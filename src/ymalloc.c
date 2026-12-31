@@ -2,6 +2,7 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <stdint.h>
 #include <string.h>
 
 #include "heap.h"
@@ -9,6 +10,7 @@
 #include "platform/os.h"
 #include "segment.h"
 #include "size_class.h"
+#include "trace.h"
 #include "ym_common.h"
 #include "ym_slab.h"
 
@@ -49,7 +51,9 @@ static YM_NOINLINE void* malloc_generic(ym_heap_t* heap, size_t size)
 	return block;
 }
 
-YM_HOT void* ym_malloc(size_t size)
+/* Untraced malloc body: every internal caller (calloc, realloc, aligned
+ * allocation) uses it so each public call records exactly one event. */
+static YM_HOT void* malloc_body(size_t size)
 {
 	ym_heap_t* heap = ym_heap_thread();
 	if (YM_LIKELY(size <= YM_DIRECT_SIZE_MAXIMUM))
@@ -66,10 +70,18 @@ YM_HOT void* ym_malloc(size_t size)
 	return malloc_generic(heap, size);
 }
 
-YM_HOT void ym_free(void* pointer)
+YM_HOT void* ym_malloc(size_t size)
 {
-	if (pointer == NULL)
-		return;
+	void* pointer = malloc_body(size);
+#if YM_TRACE
+	ym_trace_record(YM_TRACE_MALLOC, (uint64_t)(uintptr_t)pointer, 0, size);
+#endif
+	return pointer;
+}
+
+/* Untraced free body; see malloc_body. */
+static void free_body(void* pointer)
+{
 	ym_segment_t* segment = ym_segment_of(pointer);
 	ym_slab_t* slab = ym_slab_of(segment, pointer);
 	ym_heap_t* heap = ym_heap_thread();
@@ -86,6 +98,18 @@ YM_HOT void ym_free(void* pointer)
 		return;
 	}
 	ym_heap_free_remote(heap, slab, pointer);
+}
+
+YM_HOT void ym_free(void* pointer)
+{
+	if (pointer == NULL)
+		return;
+#if YM_TRACE
+	/* Recorded before the block is freed: pointer is the freed
+	 * pointer, argument and size are 0 (docs/DESIGN.md 13.1). */
+	ym_trace_record(YM_TRACE_FREE, (uint64_t)(uintptr_t)pointer, 0, 0);
+#endif
+	free_body(pointer);
 }
 
 size_t ym_usable_size(const void* pointer)
@@ -107,11 +131,18 @@ void* ym_calloc(size_t count, size_t size)
 		errno = ENOMEM;
 		return NULL;
 	}
+	void* pointer;
 	if (total > YM_MEDIUM_SIZE_MAXIMUM)
-		return ym_large_allocate_zeroed(total);
-	void* pointer = ym_malloc(total);
-	if (pointer != NULL)
-		memset(pointer, 0, total);
+		pointer = ym_large_allocate_zeroed(total);
+	else
+	{
+		pointer = malloc_body(total);
+		if (pointer != NULL)
+			memset(pointer, 0, total);
+	}
+#if YM_TRACE
+	ym_trace_record(YM_TRACE_CALLOC, (uint64_t)(uintptr_t)pointer, 0, total);
+#endif
 	return pointer;
 }
 
@@ -126,14 +157,14 @@ void ym_thread_flush(void)
  * place; costs at least two pages per such block. */
 #define YM_REALLOC_HEADROOM_THRESHOLD YM_SMALL_SIZE_MAXIMUM
 
-void* ym_realloc(void* pointer, size_t size)
+static void* realloc_body(void* pointer, size_t size)
 {
 	if (pointer == NULL)
-		return ym_malloc(size);
+		return malloc_body(size);
 	if (size == 0)
 	{
-		ym_free(pointer);
-		return ym_malloc(0);
+		free_body(pointer);
+		return malloc_body(0);
 	}
 	ym_segment_t* segment = ym_segment_of(pointer);
 	ym_slab_t* slab = ym_slab_of(segment, pointer);
@@ -151,18 +182,29 @@ void* ym_realloc(void* pointer, size_t size)
 			return NULL;
 		}
 		memcpy(headroom_pointer, pointer, (usable < size) ? usable : size);
-		ym_free(pointer);
+		free_body(pointer);
 		return headroom_pointer;
 	}
-	void* new_pointer = ym_malloc(size);
+	void* new_pointer = malloc_body(size);
 	if (new_pointer == NULL)
 	{
 		errno = ENOMEM;
 		return NULL;
 	}
 	memcpy(new_pointer, pointer, (usable < size) ? usable : size);
-	ym_free(pointer);
+	free_body(pointer);
 	return new_pointer;
+}
+
+void* ym_realloc(void* pointer, size_t size)
+{
+	void* result = realloc_body(pointer, size);
+#if YM_TRACE
+	/* One event per public call: pointer is the result, argument the old
+	 * pointer (docs/DESIGN.md 13.1). */
+	ym_trace_record(YM_TRACE_REALLOC, (uint64_t)(uintptr_t)result, (uint64_t)(uintptr_t)pointer, size);
+#endif
+	return result;
 }
 
 /* True when alignment is a power of two; 0 is not. */
@@ -183,7 +225,7 @@ static YM_NOINLINE void* aligned_allocate(size_t alignment, size_t size)
 		/* Every block is 8-byte aligned and every class of 16 bytes or more
 		 * is a multiple of 16, so allocating max(size, alignment) bytes gives
 		 * an alignment of at most 16; class 8 alone is only 8-aligned. */
-		return ym_malloc(minimum);
+		return malloc_body(minimum);
 	}
 
 	if (alignment <= 65536 && minimum <= YM_MEDIUM_SIZE_MAXIMUM)
@@ -196,7 +238,7 @@ static YM_NOINLINE void* aligned_allocate(size_t alignment, size_t size)
 		{
 			size_t class_size = ym_size_class_size(class_index);
 			if (class_size % alignment == 0)
-				return ym_malloc(class_size);
+				return malloc_body(class_size);
 		}
 		/* Unreachable: 262144 is a multiple of every power-of-two alignment
 		 * up to 64 KiB, so the walk always ends by the last class. */
@@ -217,6 +259,9 @@ int ym_posix_memalign(void** result, size_t alignment, size_t size)
 	if (pointer == NULL)
 		return ENOMEM;
 	*result = pointer;
+#if YM_TRACE
+	ym_trace_record(YM_TRACE_ALIGNED, (uint64_t)(uintptr_t)pointer, alignment, size);
+#endif
 	return 0;
 }
 
@@ -230,6 +275,10 @@ void* ym_aligned_alloc(size_t alignment, size_t size)
 	void* pointer = aligned_allocate(alignment, size);
 	if (pointer == NULL)
 		errno = ENOMEM;
+#if YM_TRACE
+	if (pointer != NULL)
+		ym_trace_record(YM_TRACE_ALIGNED, (uint64_t)(uintptr_t)pointer, alignment, size);
+#endif
 	return pointer;
 }
 
@@ -245,6 +294,10 @@ void* ym_memalign(size_t alignment, size_t size)
 	void* pointer = aligned_allocate(alignment, size);
 	if (pointer == NULL)
 		errno = ENOMEM;
+#if YM_TRACE
+	if (pointer != NULL)
+		ym_trace_record(YM_TRACE_ALIGNED, (uint64_t)(uintptr_t)pointer, alignment, size);
+#endif
 	return pointer;
 }
 

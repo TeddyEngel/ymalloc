@@ -12,6 +12,7 @@ void run_cache_tests(void);
 void run_os_tests(void);
 void run_lock_tests(void);
 void run_thread_tests(void);
+void run_trace_tests(void);
 void run_bench_statistics_tests(void);
 void run_bench_random_tests(void);
 void run_bench_allocator_tests(void);
@@ -44,6 +45,7 @@ int main(void)
 	run_os_tests();
 	run_lock_tests();
 	run_thread_tests();
+	run_trace_tests();
 	run_bench_statistics_tests();
 	run_bench_random_tests();
 	run_bench_allocator_tests();
