@@ -32,6 +32,31 @@ void* ym_calloc(size_t count, size_t size);
  * original block is left untouched. */
 void* ym_realloc(void* pointer, size_t size);
 
+/* Aligned allocation (docs/DESIGN.md 12.4). alignment must be a power of
+ * two; alignments at or above the segment size (4 MiB) are rejected because
+ * the region header must stay inside the segment-aligned region. Allocation
+ * failures set errno to ENOMEM and return NULL (or ENOMEM from
+ * ym_posix_memalign); the fast paths are unaffected. */
+
+/* Allocates size bytes aligned to alignment. Returns 0 and sets *result on
+ * success. Returns EINVAL and leaves *result untouched when alignment is not
+ * a power of two or not a multiple of sizeof(void*); returns ENOMEM when the
+ * allocation fails. */
+int ym_posix_memalign(void** result, size_t alignment, size_t size);
+
+/* Allocates size bytes aligned to alignment, which must be a power of two;
+ * otherwise returns NULL and sets errno to EINVAL. Returns NULL and sets errno
+ * to ENOMEM when the allocation fails. */
+void* ym_aligned_alloc(size_t alignment, size_t size);
+
+/* Like ym_aligned_alloc, but alignments below sizeof(void*) are raised to
+ * sizeof(void*). */
+void* ym_memalign(size_t alignment, size_t size);
+
+/* ym_memalign(ym_os_page_size(), size): allocates size bytes on a page
+ * boundary. */
+void* ym_valloc(size_t size);
+
 /* Flushes the calling thread's remote free cache. */
 void ym_thread_flush(void);
 

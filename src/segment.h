@@ -49,6 +49,7 @@ typedef struct ym_segment_s
 	 * where the whole struct is larger than a page. */
 	size_t large_region_size;             /* bytes reserved */
 	size_t large_requested_size;          /* bytes the caller asked for */
+	size_t large_user_offset;             /* bytes from region start to the user pointer */
 	ym_slab_t slabs[YM_SLABS_PER_SEGMENT];/* slabs[0] is unused padding so the index math stays simple */
 } ym_segment_t;
 

@@ -246,6 +246,34 @@ void test_LargeCache_EntryOlderThanDecay_ReleasedOnNextFree(void)
 	ym_large_cache_flush();
 }
 
+void test_LargeAllocateAligned_Alignment_UsableSizeExcludesOffset(void)
+{
+	ym_large_cache_flush();
+
+	// Arrange
+	const size_t one_mebibyte = 1024 * 1024;
+	const size_t requested = 1000;
+	void* pointer = ym_large_allocate_aligned(requested, one_mebibyte);
+	TEST_ASSERT_NOT_NULL(pointer);
+	TEST_ASSERT_EQUAL_UINT64(0, (uintptr_t)pointer % one_mebibyte);
+	ym_segment_t* region = ym_segment_of(pointer);
+	TEST_ASSERT_EQUAL_UINT(one_mebibyte, region->large_user_offset);
+	TEST_ASSERT_TRUE(ym_large_usable_size(region) >= requested);
+	ym_free(pointer);
+	TEST_ASSERT_EQUAL_UINT(1u, ym_large_cache_count());
+
+	// Act: a plain allocation reuses the cached region
+	const size_t reuse_size = one_mebibyte;
+	void* reused_pointer = ym_large_allocate(reuse_size);
+
+	// Assert
+	TEST_ASSERT_NOT_NULL(reused_pointer);
+	TEST_ASSERT_EQUAL_PTR((char*)region + ym_os_page_size(), reused_pointer);
+	TEST_ASSERT_EQUAL_UINT(ym_os_page_size(), region->large_user_offset);
+	ym_large_free(ym_segment_of(reused_pointer));
+	ym_large_cache_flush();
+}
+
 void run_large_tests(void)
 {
 	RUN_TEST(test_LargeAllocate_Size_ReturnsPagePastSegmentAlignedRegion);
@@ -258,4 +286,5 @@ void run_large_tests(void)
 	RUN_TEST(test_LargeCache_SeventeenFrees_KeepsSixteen);
 	RUN_TEST(test_LargeCache_BytesAboveLimit_ReleasesOldestFirst);
 	RUN_TEST(test_LargeCache_EntryOlderThanDecay_ReleasedOnNextFree);
+	RUN_TEST(test_LargeAllocateAligned_Alignment_UsableSizeExcludesOffset);
 }

@@ -1176,6 +1176,116 @@ void test_Realloc_PointerFromOtherThread_Works(void)
 	ym_free(resized);
 }
 
+void test_PosixMemalign_InvalidAlignment_ReturnsEinval(void)
+{
+	// Arrange: a sentinel proves *result stays untouched on failure
+	void* pointer = (void*)(uintptr_t)0x1234;
+	const size_t invalid_alignments[] = { 3, 24, 4 };
+	const size_t alignment_count = sizeof(invalid_alignments) / sizeof(invalid_alignments[0]);
+
+	for (size_t index = 0; index < alignment_count; index++)
+	{
+		// Act
+		int result = ym_posix_memalign(&pointer, invalid_alignments[index], 100);
+
+		// Assert
+		TEST_ASSERT_EQUAL_INT_MESSAGE(EINVAL, result, "alignment");
+		TEST_ASSERT_EQUAL_PTR_MESSAGE((void*)(uintptr_t)0x1234, pointer, "result untouched");
+	}
+}
+
+void test_PosixMemalign_EveryPowerOfTwoUpToOneMebibyte_ReturnsAlignedWritableBlock(void)
+{
+	static const size_t sizes[] = { 1, 100, 5000, 70000, 300000 };
+	const size_t size_count = sizeof(sizes) / sizeof(sizes[0]);
+
+	for (size_t alignment = 8; alignment <= 1024 * 1024; alignment *= 2)
+	{
+		for (size_t index = 0; index < size_count; index++)
+		{
+			size_t size = sizes[index];
+
+			// Act
+			void* pointer = NULL;
+			int result = ym_posix_memalign(&pointer, alignment, size);
+
+			// Assert
+			TEST_ASSERT_EQUAL_INT_MESSAGE(0, result, "alignment");
+			TEST_ASSERT_NOT_NULL_MESSAGE(pointer, "alignment");
+			TEST_ASSERT_EQUAL_UINT64_MESSAGE(0, (uintptr_t)pointer % alignment, "alignment");
+			TEST_ASSERT_TRUE_MESSAGE(ym_usable_size(pointer) >= size, "usable size");
+			memset(pointer, 0x5A, size);
+			unsigned char* bytes = pointer;
+			TEST_ASSERT_EQUAL_UINT8_MESSAGE(0x5A, bytes[size - 1], "last byte");
+			ym_free(pointer);
+		}
+	}
+
+	/* The large-path allocations above fill the process-wide large cache;
+	 * empty it so later tests in this suite start from a clean cache. */
+	ym_large_cache_flush();
+}
+
+void test_PosixMemalign_SegmentSizedAlignment_ReturnsEnomem(void)
+{
+	// Arrange
+	void* pointer = NULL;
+
+	// Act
+	int result = ym_posix_memalign(&pointer, YM_SEGMENT_SIZE, 100);
+
+	// Assert: documented limitation, alignment at or above the segment size
+	TEST_ASSERT_EQUAL_INT(ENOMEM, result);
+	TEST_ASSERT_NULL(pointer);
+}
+
+void test_AlignedAlloc_NotPowerOfTwo_ReturnsNullWithEinval(void)
+{
+	const size_t invalid_alignments[] = { 3, 24, 0 };
+	const size_t alignment_count = sizeof(invalid_alignments) / sizeof(invalid_alignments[0]);
+
+	for (size_t index = 0; index < alignment_count; index++)
+	{
+		// Arrange
+		errno = 0;
+
+		// Act
+		void* pointer = ym_aligned_alloc(invalid_alignments[index], 100);
+
+		// Assert
+		TEST_ASSERT_NULL_MESSAGE(pointer, "alignment");
+		TEST_ASSERT_EQUAL_INT_MESSAGE(EINVAL, errno, "alignment");
+	}
+}
+
+void test_Memalign_SmallAlignment_IsRaisedAndAligned(void)
+{
+	// Act
+	void* pointer = ym_memalign(2, 10);
+
+	// Assert: alignment 2 is raised to sizeof(void*), so the block is 8-aligned
+	TEST_ASSERT_NOT_NULL(pointer);
+	TEST_ASSERT_EQUAL_UINT64(0, (uintptr_t)pointer & 7);
+	memset(pointer, 0x5A, 10);
+	ym_free(pointer);
+}
+
+void test_Valloc_Size_IsPageAligned(void)
+{
+	// Arrange
+	const size_t page_size = ym_os_page_size();
+
+	// Act
+	void* pointer = ym_valloc(12345);
+
+	// Assert
+	TEST_ASSERT_NOT_NULL(pointer);
+	TEST_ASSERT_EQUAL_UINT64(0, (uintptr_t)pointer % page_size);
+	TEST_ASSERT_TRUE(ym_usable_size(pointer) >= 12345);
+	memset(pointer, 0x5A, 12345);
+	ym_free(pointer);
+}
+
 void run_ymalloc_tests(void)
 {
 	RUN_TEST(test_Malloc_EverySmallSize_ReturnsWritableAlignedMemory);
@@ -1212,4 +1322,10 @@ void run_ymalloc_tests(void)
 	RUN_TEST(test_Realloc_GrowAcrossSmallMediumAndLarge_PreservesContents);
 	RUN_TEST(test_Realloc_ImpossibleSize_ReturnsNullAndKeepsOriginal);
 	RUN_TEST(test_Realloc_PointerFromOtherThread_Works);
+	RUN_TEST(test_PosixMemalign_InvalidAlignment_ReturnsEinval);
+	RUN_TEST(test_PosixMemalign_EveryPowerOfTwoUpToOneMebibyte_ReturnsAlignedWritableBlock);
+	RUN_TEST(test_PosixMemalign_SegmentSizedAlignment_ReturnsEnomem);
+	RUN_TEST(test_AlignedAlloc_NotPowerOfTwo_ReturnsNullWithEinval);
+	RUN_TEST(test_Memalign_SmallAlignment_IsRaisedAndAligned);
+	RUN_TEST(test_Valloc_Size_IsPageAligned);
 }
