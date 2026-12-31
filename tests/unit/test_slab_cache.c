@@ -5,8 +5,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
-#define PAGE_SIZE 4096
+#define PAGE_SIZE ((size_t)sysconf(_SC_PAGESIZE))
 
 static int constructor_call_count = 0;
 static int destructor_call_count = 0;
@@ -105,6 +106,22 @@ void test_CacheDestroy_WithDestructor_CallsDestructorForAllChunks(void)
 
     // Assert
     TEST_ASSERT_EQUAL(constructor_calls_at_create, destructor_call_count);
+}
+
+void test_CacheCreate_WithPageSizeBelowSystemPage_UsesSystemPageSize(void)
+{
+	// Arrange
+	size_t system_page_size = (size_t)sysconf(_SC_PAGESIZE);
+
+	// Act
+	slab_cache_t* cache = slab_cache_create("test_cache", 4096, 64, 0, NULL, NULL);
+
+	// Assert
+	TEST_ASSERT_NOT_NULL(cache);
+	TEST_ASSERT_EQUAL(system_page_size, cache->page_size);
+	TEST_ASSERT_EQUAL(0, cache->slab_size % system_page_size);
+
+	slab_cache_destroy(cache);
 }
 
 // ============================================================================
@@ -655,6 +672,7 @@ void run_slab_cache_tests(void)
     RUN_TEST(test_CacheCreate_PreallocatesOneSlab);
     RUN_TEST(test_CacheCreate_WithConstructor_CallsConstructorForAllChunks);
     RUN_TEST(test_CacheDestroy_WithDestructor_CallsDestructorForAllChunks);
+    RUN_TEST(test_CacheCreate_WithPageSizeBelowSystemPage_UsesSystemPageSize);
 
     RUN_TEST(test_Alloc_SingleAllocation_ReturnsNonNull);
     RUN_TEST(test_Alloc_SingleAllocation_IncrementsRefcount);
