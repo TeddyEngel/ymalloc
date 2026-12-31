@@ -540,7 +540,7 @@ void ym_os_decommit(void* address, size_t size);   /* pages may be dropped; cont
 void ym_os_recommit(void* address, size_t size);   /* before reusing decommitted pages */
 ```
 
-macOS: `madvise(MADV_FREE_REUSABLE)` and `madvise(MADV_FREE_REUSE)` (the pair keeps the task's footprint accounting right). Linux: `madvise(MADV_DONTNEED)` and nothing. Both take page-aligned ranges.
+macOS: decommit maps a fresh anonymous mapping over the range with `mmap(MAP_FIXED)`, and recommit does nothing. Measured on macOS 27 with 64 MiB of touched memory: `MADV_FREE_REUSABLE` drops the physical footprint but leaves the resident size untouched, `MADV_DONTNEED` changes neither, and the `MAP_FIXED` remap drops both. Linux: `madvise(MADV_DONTNEED)` and nothing. Both take page-aligned ranges.
 
 ### 14.2 Purging retired spans
 
