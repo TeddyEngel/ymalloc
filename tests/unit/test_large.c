@@ -97,10 +97,165 @@ void test_LargeAllocate_HugeSize_ReturnsNull(void)
 	TEST_ASSERT_NULL(pointer);
 }
 
+void test_LargeFree_ThenAllocateSameSize_ReusesRegion(void)
+{
+	ym_large_cache_flush();
+
+	// Arrange
+	const size_t one_mebibyte = 1024 * 1024;
+	void* pointer = ym_large_allocate(one_mebibyte);
+	TEST_ASSERT_NOT_NULL(pointer);
+	ym_segment_t* region = ym_segment_of(pointer);
+
+	// Act
+	ym_large_free(region);
+	unsigned cached_count = ym_large_cache_count();
+	void* reused_pointer = ym_large_allocate(one_mebibyte);
+
+	// Assert
+	TEST_ASSERT_EQUAL_UINT(1u, cached_count);
+	TEST_ASSERT_EQUAL_PTR(pointer, reused_pointer);
+	TEST_ASSERT_EQUAL_UINT(0u, ym_large_cache_count());
+
+	ym_large_free(ym_segment_of(reused_pointer));
+	ym_large_cache_set_decay_nanoseconds(YM_LARGE_CACHE_DECAY_DEFAULT);
+}
+
+void test_LargeAllocate_CachedRegionMoreThanQuarterLarger_IsNotReused(void)
+{
+	ym_large_cache_flush();
+
+	// Arrange
+	void* big_pointer = ym_large_allocate(4 * 1024 * 1024);
+	TEST_ASSERT_NOT_NULL(big_pointer);
+	ym_large_free(ym_segment_of(big_pointer));
+
+	// Act
+	void* small_pointer = ym_large_allocate(1024 * 1024);
+
+	// Assert
+	TEST_ASSERT_NOT_NULL(small_pointer);
+	TEST_ASSERT_TRUE(small_pointer != big_pointer);
+	TEST_ASSERT_EQUAL_UINT(1u, ym_large_cache_count());
+
+	ym_large_free(ym_segment_of(small_pointer));
+	ym_large_cache_set_decay_nanoseconds(YM_LARGE_CACHE_DECAY_DEFAULT);
+}
+
+void test_LargeAllocate_SlightlySmallerRequest_ReusesAndUpdatesRequestedSize(void)
+{
+	ym_large_cache_flush();
+
+	// Arrange
+	const size_t one_mebibyte = 1024 * 1024;
+	void* pointer = ym_large_allocate(one_mebibyte);
+	TEST_ASSERT_NOT_NULL(pointer);
+	ym_segment_t* region = ym_segment_of(pointer);
+	size_t original_region_size = region->large_region_size;
+	ym_large_free(region);
+
+	// Act
+	const size_t smaller_size = one_mebibyte - 100000;
+	void* reused_pointer = ym_large_allocate(smaller_size);
+
+	// Assert
+	TEST_ASSERT_NOT_NULL(reused_pointer);
+	TEST_ASSERT_EQUAL_PTR(pointer, reused_pointer);
+	ym_segment_t* reused_region = ym_segment_of(reused_pointer);
+	TEST_ASSERT_EQUAL_UINT(smaller_size, reused_region->large_requested_size);
+	TEST_ASSERT_EQUAL_UINT(original_region_size, reused_region->large_region_size);
+
+	ym_large_free(reused_region);
+	ym_large_cache_set_decay_nanoseconds(YM_LARGE_CACHE_DECAY_DEFAULT);
+}
+
+void test_LargeCache_SeventeenFrees_KeepsSixteen(void)
+{
+	ym_large_cache_flush();
+
+	// Arrange
+	enum { region_count = 17 };
+	ym_segment_t* regions[region_count];
+	for (int i = 0; i < region_count; i++)
+	{
+		void* pointer = ym_large_allocate(300000);
+		TEST_ASSERT_NOT_NULL(pointer);
+		regions[i] = ym_segment_of(pointer);
+	}
+
+	// Act
+	for (int i = 0; i < region_count; i++)
+		ym_large_free(regions[i]);
+
+	// Assert
+	TEST_ASSERT_EQUAL_UINT(16u, ym_large_cache_count());
+
+	ym_large_cache_flush();
+	ym_large_cache_set_decay_nanoseconds(YM_LARGE_CACHE_DECAY_DEFAULT);
+}
+
+void test_LargeCache_BytesAboveLimit_ReleasesOldestFirst(void)
+{
+	ym_large_cache_flush();
+
+	// Arrange
+	const size_t thirty_mebibytes = 30 * 1024 * 1024;
+	void* a_pointer = ym_large_allocate(thirty_mebibytes);
+	void* b_pointer = ym_large_allocate(thirty_mebibytes);
+	void* c_pointer = ym_large_allocate(thirty_mebibytes);
+	TEST_ASSERT_NOT_NULL(a_pointer);
+	TEST_ASSERT_NOT_NULL(b_pointer);
+	TEST_ASSERT_NOT_NULL(c_pointer);
+
+	// Act
+	ym_large_free(ym_segment_of(a_pointer));
+	ym_large_free(ym_segment_of(b_pointer));
+	ym_large_free(ym_segment_of(c_pointer));
+
+	// Assert
+	TEST_ASSERT_TRUE(ym_large_cache_bytes() <= YM_LARGE_CACHE_BYTES_MAXIMUM);
+	TEST_ASSERT_EQUAL_UINT(2u, ym_large_cache_count());
+	void* reused_pointer = ym_large_allocate(thirty_mebibytes);
+	TEST_ASSERT_NOT_NULL(reused_pointer);
+	TEST_ASSERT_TRUE(reused_pointer != a_pointer);
+
+	ym_large_free(ym_segment_of(reused_pointer));
+	ym_large_cache_flush();
+	ym_large_cache_set_decay_nanoseconds(YM_LARGE_CACHE_DECAY_DEFAULT);
+}
+
+void test_LargeCache_EntryOlderThanDecay_ReleasedOnNextFree(void)
+{
+	ym_large_cache_flush();
+
+	// Arrange
+	ym_large_cache_set_decay_nanoseconds(0);
+	void* first_pointer = ym_large_allocate(1024 * 1024);
+	void* second_pointer = ym_large_allocate(1024 * 1024);
+	TEST_ASSERT_NOT_NULL(first_pointer);
+	TEST_ASSERT_NOT_NULL(second_pointer);
+
+	// Act
+	ym_large_free(ym_segment_of(first_pointer));
+	ym_large_free(ym_segment_of(second_pointer));
+
+	// Assert
+	TEST_ASSERT_EQUAL_UINT(1u, ym_large_cache_count());
+
+	ym_large_cache_set_decay_nanoseconds(YM_LARGE_CACHE_DECAY_DEFAULT);
+	ym_large_cache_flush();
+}
+
 void run_large_tests(void)
 {
 	RUN_TEST(test_LargeAllocate_Size_ReturnsPagePastSegmentAlignedRegion);
 	RUN_TEST(test_LargeUsableSize_Region_IsRegionMinusPage);
 	RUN_TEST(test_Free_LargeFromOtherThread_Releases);
 	RUN_TEST(test_LargeAllocate_HugeSize_ReturnsNull);
+	RUN_TEST(test_LargeFree_ThenAllocateSameSize_ReusesRegion);
+	RUN_TEST(test_LargeAllocate_CachedRegionMoreThanQuarterLarger_IsNotReused);
+	RUN_TEST(test_LargeAllocate_SlightlySmallerRequest_ReusesAndUpdatesRequestedSize);
+	RUN_TEST(test_LargeCache_SeventeenFrees_KeepsSixteen);
+	RUN_TEST(test_LargeCache_BytesAboveLimit_ReleasesOldestFirst);
+	RUN_TEST(test_LargeCache_EntryOlderThanDecay_ReleasedOnNextFree);
 }

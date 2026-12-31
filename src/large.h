@@ -2,8 +2,14 @@
 #define YM_LARGE_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include "segment.h"
+
+/* Limits of the process-wide cache of freed large regions (DESIGN 12.2). */
+#define YM_LARGE_CACHE_ENTRIES 16
+#define YM_LARGE_CACHE_BYTES_MAXIMUM (64 * 1024 * 1024)
+#define YM_LARGE_CACHE_DECAY_DEFAULT ((uint64_t)1000000000)
 
 /* Large objects (docs/DESIGN.md 12.2): sizes above YM_MEDIUM_SIZE_MAXIMUM
  * get their own OS region. The first page holds the ym_segment_t header,
@@ -12,14 +18,25 @@
  * path, which dispatches on the YM_KIND_LARGE strategy byte. */
 
 /* Reserves a region of round_up(size + page_size, page_size) bytes aligned
- * to YM_SEGMENT_SIZE and returns region + page_size. The region memory is
- * zeroed. Returns NULL on overflow or when the OS refuses memory. */
+ * to YM_SEGMENT_SIZE and returns region + page_size. A freshly reserved
+ * region is zeroed; a region reused from the large cache is NOT zeroed and
+ * keeps the previous contents. Returns NULL on overflow or when the OS
+ * refuses memory. */
 void* ym_large_allocate(size_t size);
 
-/* Releases a large region returned by ym_large_allocate. */
+/* Puts a large region returned by ym_large_allocate into the process-wide
+ * cache, or releases it to the OS when the cache is full, expired, or the
+ * region is too big to keep. */
 void ym_large_free(ym_segment_t* region);
 
 /* Bytes the caller may use in a large region: large_region_size - page_size. */
 size_t ym_large_usable_size(const ym_segment_t* region);
+
+/* Test hooks for the large cache. For unit and stress tests only; not part
+ * of the allocator's internal API. */
+unsigned ym_large_cache_count(void);
+size_t ym_large_cache_bytes(void);
+void ym_large_cache_flush(void);
+void ym_large_cache_set_decay_nanoseconds(uint64_t decay);
 
 #endif

@@ -2,6 +2,7 @@
 #define YM_PLATFORM_OS_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 /* Returns the OS page size, cached after the first call. */
 size_t ym_os_page_size(void);
@@ -14,5 +15,9 @@ void* ym_os_reserve_aligned(size_t size, size_t alignment);
 
 /* Releases memory previously returned by ym_os_reserve_aligned. */
 void ym_os_release(void* address, size_t size);
+
+/* Monotonic clock in nanoseconds, for measuring cache ages. Returns 0 if
+ * the clock is unavailable. Any thread may call it. */
+uint64_t ym_os_now_nanoseconds(void);
 
 #endif

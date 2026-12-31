@@ -138,9 +138,20 @@ void test_Release_AfterReserve_AddressCanBeReservedAgain(void)
 	ym_os_release(second_address, page_size);
 }
 
+void test_OsNowNanoseconds_TwoCalls_IsMonotonic(void)
+{
+	// Act
+	uint64_t first_call = ym_os_now_nanoseconds();
+	uint64_t second_call = ym_os_now_nanoseconds();
+
+	// Assert: the monotonic clock never goes backwards
+	TEST_ASSERT_TRUE(second_call >= first_call);
+}
+
 void run_os_tests(void)
 {
 	RUN_TEST(test_PageSize_Always_IsPowerOfTwoAndAtLeast4096);
+	RUN_TEST(test_OsNowNanoseconds_TwoCalls_IsMonotonic);
 	RUN_TEST(test_ReserveAligned_SegmentAlignment_ReturnsAlignedPointer);
 	RUN_TEST(test_ReserveAligned_Memory_IsZeroedAndWritable);
 	RUN_TEST(test_ReserveAligned_ManyReservations_AllAligned);
