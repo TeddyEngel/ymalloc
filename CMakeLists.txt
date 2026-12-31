@@ -49,6 +49,7 @@ set(YM_SOURCES
   src/slab.c
   src/size_class.c
   src/segment.c
+  src/ym_slab.c
   src/platform/os.c
   src/platform/lock.c
   src/platform/thread.c
@@ -75,6 +76,7 @@ add_executable(test_all
   tests/unit/test_slab_cache.c
   tests/unit/test_size_class.c
   tests/unit/test_segment.c
+  tests/unit/test_ym_slab.c
   tests/unit/test_os.c
   tests/unit/test_lock.c
   tests/unit/test_thread.c
@@ -101,6 +103,7 @@ endfunction()
 ym_add_stress_test(stress_slab_cache)
 ym_add_stress_test(stress_lock)
 ym_add_stress_test(stress_thread_slot)
+ym_add_stress_test(stress_slab_remote)
 
 add_executable(ym_bench
   benchmarks/ym_bench.c
