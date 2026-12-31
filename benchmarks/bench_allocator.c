@@ -1,5 +1,7 @@
 #include "bench_allocator.h"
 
+#include "ymalloc.h"
+
 #include <stdlib.h>
 #include <string.h>
 
@@ -26,10 +28,37 @@ static const ym_bench_allocator_t ym_bench_system_allocator =
 	ym_bench_system_reallocate
 };
 
-/* Static table so new allocators (ymalloc, mimalloc) are one line later. */
+static void* ym_bench_ymalloc_allocate(size_t size)
+{
+	return ym_malloc(size);
+}
+
+static void ym_bench_ymalloc_release(void* pointer)
+{
+	ym_free(pointer);
+}
+
+/* Not implemented until session 2. */
+static void* ym_bench_ymalloc_reallocate(void* pointer, size_t size)
+{
+	(void)pointer;
+	(void)size;
+	return NULL;
+}
+
+static const ym_bench_allocator_t ym_bench_ymalloc_allocator =
+{
+	"ymalloc",
+	ym_bench_ymalloc_allocate,
+	ym_bench_ymalloc_release,
+	ym_bench_ymalloc_reallocate
+};
+
+/* Static table so new allocators (mimalloc) are one line later. */
 static const ym_bench_allocator_t* const ym_bench_allocator_table[] =
 {
-	&ym_bench_system_allocator
+	&ym_bench_system_allocator,
+	&ym_bench_ymalloc_allocator
 };
 
 #define YM_BENCH_ALLOCATOR_TABLE_COUNT \

@@ -71,6 +71,7 @@ add_library(ymalloc_bench STATIC
   benchmarks/bench_timing.c
 )
 target_include_directories(ymalloc_bench PUBLIC benchmarks)
+target_link_libraries(ymalloc_bench PUBLIC ymalloc_core)
 
 add_executable(test_all
   tests/unit/test_all.c

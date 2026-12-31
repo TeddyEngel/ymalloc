@@ -236,6 +236,17 @@ static int ym_bench_benchmark_selected(const ym_bench_options_t* options, const 
 	return strstr(benchmark, options->filter) != NULL;
 }
 
+/* Probes one allocation of the size through the allocator; returns 0 when
+ * the allocator cannot serve it (NULL), releasing the probe otherwise. */
+static int ym_bench_allocator_supports_size(const ym_bench_allocator_t* allocator, size_t size)
+{
+	void* probe = allocator->allocate(size);
+	if (probe == NULL)
+		return 0;
+	allocator->release(probe);
+	return 1;
+}
+
 /* One untimed warm-up repetition per participant, then `repetitions` timed
  * repetitions that alternate between the participants, so frequency and
  * thermal drift cannot favour one of them, then one CSV line per participant
@@ -303,6 +314,8 @@ static void ym_bench_run_row_one(int row, const char* benchmark, size_t size,
 	{
 		const ym_bench_allocator_t* allocator = ym_bench_allocator_at(allocator_index);
 		if (!select_all_allocators && strcmp(allocator->name, options->allocator_name) != 0)
+			continue;
+		if (!ym_bench_allocator_supports_size(allocator, size))
 			continue;
 
 		ym_bench_run_context_t context =
