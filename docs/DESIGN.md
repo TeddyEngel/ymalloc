@@ -224,9 +224,11 @@ for (;;)
 	link(last, old_head);
 	uintptr_t new_state = (state == YM_NOTIFY_WATCH) ? YM_NOTIFY_BUSY : state;
 	uintptr_t new_value = (uintptr_t)first | new_state;
-	/* release: publishes the block contents and links to the owner's acq_rel exchange in collect */
+	/* acq_rel: release publishes the block links to the owner's collect; acquire makes the
+	   owner's earlier read of notify_next (previous watch cycle) happen before this pusher
+	   rewrites it when the state was WATCH */
 	if (atomic_compare_exchange_weak_explicit(&slab->remote_free, &old_value, new_value,
-			memory_order_release, memory_order_relaxed))
+			memory_order_acq_rel, memory_order_relaxed))
 	{
 		if (state == YM_NOTIFY_WATCH)
 			notify_owner(slab);           /* 6.3 */
@@ -276,7 +278,7 @@ A slab on the owner's full list is not visited by malloc, so a remote free must 
 - Owner moving a slab to its full list: CAS `remote_free` from exactly `(0 | NONE)` to `(0 | WATCH)`. If the CAS fails (blocks arrived, or BUSY), do not move it; collect instead.
 - Pusher seeing WATCH: its CAS stores BUSY (6.1). Then `notify_owner`:
   1. `heap = atomic_load(&slab->owner, acquire)`.
-  2. `slab->notify_next = head`, then CAS-push the slab onto `heap->notified_slabs` (release on success, relaxed on failure; loop re-reads head and rewrites `notify_next`).
+  2. `slab->notify_next = head`, then CAS-push the slab onto `heap->notified_slabs` (acq_rel on success so every earlier pusher's `notify_next` write is ordered before the owner's drain, relaxed on failure; loop re-reads head and rewrites `notify_next`).
   3. CAS `remote_free` state from BUSY to NONE, keeping the pointer bits (release).
 - Owner, on every malloc slow path: `list = atomic_exchange(&heap->notified_slabs, NULL, acquire)`. For each slab (read `notify_next` before touching it): if `in_full`, move it to the front of its class's active list and clear `in_full`.
 - The owner never retires (6.5) a slab whose state is BUSY. A pusher in BUSY state still writes to the slab's `remote_free`.

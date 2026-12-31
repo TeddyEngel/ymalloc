@@ -457,8 +457,12 @@ static void heap_notify_owner(ym_slab_t* slab)
 	for (;;)
 	{
 		slab->notify_next = head;
-		/* release: pairs with the acquire exchange in ym_heap_drain_notified */
-		if (ym_atomic_cas_weak_release(&owner->notified_slabs, &head, slab))
+		/* acq_rel: the release side pairs with the acquire exchange in
+		 * ym_heap_drain_notified, and the acquire side reads the head the
+		 * previous pusher's CAS wrote, chaining every pusher into the
+		 * owner's walk so notify_next writes deeper in the stack are
+		 * ordered before the owner reads them. */
+		if (ym_atomic_cas_weak_acq_rel(&owner->notified_slabs, &head, slab))
 			break;
 	}
 	/* ABA cannot happen because a slab is pushed at most once per watch cycle

@@ -176,9 +176,12 @@ int ym_slab_remote_push(ym_slab_t* slab, ym_block_t* first, ym_block_t* last, ui
 		ym_block_set_next(slab, last, old_head);
 		uintptr_t new_state = (state == YM_NOTIFY_WATCH) ? YM_NOTIFY_BUSY : state;
 		uintptr_t new_value = (uintptr_t)first | new_state;
-		/* release: publishes the block links to the owner's acq_rel CAS in
-		 * ym_slab_collect_remote (6.4) */
-		if (ym_atomic_cas_weak_release(&slab->remote_free, &old_value, new_value))
+		/* acq_rel: the release side publishes the block links to the owner's
+		 * acq_rel CAS in ym_slab_collect_remote (6.4); the acquire side reads
+		 * the state bits the owner's try_watch wrote, so a pusher that sees
+		 * WATCH is ordered after the owner's watch and before its
+		 * heap_notify_owner writes (6.3). */
+		if (ym_atomic_cas_weak_acq_rel(&slab->remote_free, &old_value, new_value))
 			return (state == YM_NOTIFY_WATCH) ? 1 : 0;
 	}
 }
