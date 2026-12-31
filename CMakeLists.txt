@@ -47,6 +47,9 @@ find_package(Threads REQUIRED)
 set(YM_SOURCES
   src/slab_cache.c
   src/slab.c
+  src/platform/os.c
+  src/platform/lock.c
+  src/platform/thread.c
 )
 
 add_library(ymalloc_core STATIC ${YM_SOURCES})
@@ -68,6 +71,9 @@ add_executable(test_all
   tests/unit/test_all.c
   tests/unit/test_slab.c
   tests/unit/test_slab_cache.c
+  tests/unit/test_os.c
+  tests/unit/test_lock.c
+  tests/unit/test_thread.c
   tests/unit/test_bench_statistics.c
   tests/unit/test_bench_random.c
   tests/unit/test_bench_allocator.c
@@ -89,9 +95,18 @@ function(ym_add_stress_test name)
 endfunction()
 
 ym_add_stress_test(stress_slab_cache)
+ym_add_stress_test(stress_lock)
+ym_add_stress_test(stress_thread_slot)
 
 add_executable(ym_bench
   benchmarks/ym_bench.c
 )
 target_link_libraries(ym_bench PRIVATE ymalloc_core ymalloc_bench)
 target_compile_options(ym_bench PRIVATE -O3)
+
+add_executable(tls_bench
+  benchmarks/tls_bench.c
+)
+target_include_directories(tls_bench PRIVATE src)
+target_link_libraries(tls_bench PRIVATE ymalloc_core ymalloc_bench)
+target_compile_options(tls_bench PRIVATE -O3)

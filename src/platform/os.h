@@ -1,0 +1,18 @@
+#ifndef YM_PLATFORM_OS_H
+#define YM_PLATFORM_OS_H
+
+#include <stddef.h>
+
+/* Returns the OS page size, cached after the first call. */
+size_t ym_os_page_size(void);
+
+/* Reserves size bytes of zero-filled memory aligned to alignment.
+ * size and alignment must be multiples of the page size and alignment must
+ * be a power of two, otherwise the call returns NULL. Returns NULL on
+ * failure. */
+void* ym_os_reserve_aligned(size_t size, size_t alignment);
+
+/* Releases memory previously returned by ym_os_reserve_aligned. */
+void ym_os_release(void* address, size_t size);
+
+#endif
