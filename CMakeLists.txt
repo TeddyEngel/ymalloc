@@ -57,6 +57,7 @@ enable_testing()
 
 add_library(ymalloc_bench STATIC
   benchmarks/bench_allocator.c
+  benchmarks/bench_limits.c
   benchmarks/bench_random.c
   benchmarks/bench_statistics.c
   benchmarks/bench_timing.c
@@ -70,6 +71,7 @@ add_executable(test_all
   tests/unit/test_bench_statistics.c
   tests/unit/test_bench_random.c
   tests/unit/test_bench_allocator.c
+  tests/unit/test_bench_limits.c
   tests/unity/unity.c
 )
 target_include_directories(test_all PRIVATE tests src)

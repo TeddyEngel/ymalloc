@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include "bench_allocator.h"
+#include "bench_limits.h"
 #include "bench_random.h"
 #include "bench_statistics.h"
 #include "bench_timing.h"
@@ -25,6 +26,10 @@
 #define YM_BENCH_RANDOM_SIZES_SEED 42
 #define YM_BENCH_SHUFFLE_ORDER_SEED 43
 #define YM_BENCH_SLAB_CACHE_ALIGN 8
+
+/* Row 3 keeps objects of random sizes 8 to 1024 live; the live-byte cap
+ * uses the largest possible object size, not the 516 B mean. */
+#define YM_BENCH_ROW_THREE_CAP_SIZE 1024
 
 static const size_t row_one_sizes[] =
 {
@@ -57,6 +62,15 @@ typedef struct ym_bench_run_context_s
 	const size_t* shuffled_indices; /* row 3 only */
 	slab_cache_t* slab_cache; /* row 2 slab_cache column only */
 } ym_bench_run_context_t;
+
+/* One competitor for a (benchmark, size) group: the CSV allocator column
+ * name and the run context. Its samples live in the samples array handed
+ * out by ym_bench_run_and_report. */
+typedef struct ym_bench_participant_s
+{
+	const char* name;
+	ym_bench_run_context_t context;
+} ym_bench_participant_t;
 
 typedef double (*ym_bench_repetition_function)(void* run_context);
 
@@ -222,33 +236,123 @@ static int ym_bench_benchmark_selected(const ym_bench_options_t* options, const 
 	return strstr(benchmark, options->filter) != NULL;
 }
 
-/* One untimed warm-up repetition, then the timed repetitions, then one CSV
- * line built from ym_bench_summarize. */
-static void ym_bench_run_and_report(int row, const char* benchmark, const char* allocator_name,
-	size_t size, const ym_bench_run_context_t* context,
-	ym_bench_repetition_function repetition, size_t repetitions, size_t operations)
+/* One untimed warm-up repetition per participant, then `repetitions` timed
+ * repetitions that alternate between the participants, so frequency and
+ * thermal drift cannot favour one of them, then one CSV line per participant
+ * built from ym_bench_summarize. `operations` sizes the pointer array and is
+ * the CSV operations column. When `prefault_pointers` is set, the pointer
+ * array is zeroed (untimed) before every timed repetition. */
+static void ym_bench_run_and_report(int row, const char* benchmark,
+	ym_bench_participant_t* participants, size_t participant_count,
+	ym_bench_repetition_function repetition, size_t repetitions,
+	size_t operations, int prefault_pointers)
 {
-	double* samples = malloc(repetitions * sizeof(double));
+	double* samples = calloc(participant_count * repetitions, sizeof(double));
 	if (samples == NULL)
 		ym_bench_fail("out of memory for the samples");
 
-	(void)repetition((void*)context);
+	for (size_t participant_index = 0; participant_index < participant_count; participant_index++)
+		(void)repetition((void*)&participants[participant_index].context);
 
-	for (size_t i = 0; i < repetitions; i++)
-		samples[i] = repetition((void*)context);
+	for (size_t repetition_index = 0; repetition_index < repetitions; repetition_index++)
+	{
+		for (size_t participant_index = 0; participant_index < participant_count; participant_index++)
+		{
+			ym_bench_participant_t* participant = &participants[participant_index];
+			if (prefault_pointers)
+				memset(participant->context.pointers, 0, operations * sizeof(void*));
+			samples[participant_index * repetitions + repetition_index] =
+				repetition((void*)&participant->context);
+		}
+	}
 
-	ym_bench_summary_t summary;
-	ym_bench_summarize(samples, repetitions, &summary);
+	for (size_t participant_index = 0; participant_index < participant_count; participant_index++)
+	{
+		ym_bench_participant_t* participant = &participants[participant_index];
+		ym_bench_summary_t summary;
+		ym_bench_summarize(&samples[participant_index * repetitions], repetitions, &summary);
 
-	double operations_per_second = 1.0e9 / summary.median;
-	long peak_rss_kilobytes = ym_bench_peak_rss_kilobytes();
+		double operations_per_second = 1.0e9 / summary.median;
+		long peak_rss_kilobytes = ym_bench_peak_rss_kilobytes();
 
-	printf("%d,%s,%s,%zu,%d,%zu,%zu,%.2f,%.2f,%.2f,%.0f,%ld\n",
-		row, benchmark, allocator_name, size, YM_BENCH_THREADS,
-		repetitions, operations, summary.median, summary.percentile_95,
-		summary.minimum, operations_per_second, peak_rss_kilobytes);
+		printf("%d,%s,%s,%zu,%d,%zu,%zu,%.2f,%.2f,%.2f,%.0f,%ld\n",
+			row, benchmark, participant->name, participant->context.size, YM_BENCH_THREADS,
+			repetitions, operations, summary.median, summary.percentile_95,
+			summary.minimum, operations_per_second, peak_rss_kilobytes);
+	}
 
 	free(samples);
+}
+
+/* Row 1 row: one participant per selected allocator sharing a pointer array
+ * sized to `operations`. `operations` is already the effective count, capped
+ * or not by the caller. */
+static void ym_bench_run_row_one(int row, const char* benchmark, size_t size,
+	ym_bench_repetition_function repetition, const ym_bench_options_t* options,
+	int select_all_allocators, size_t operations, int prefault_pointers)
+{
+	const size_t allocator_count = ym_bench_allocator_count();
+	ym_bench_participant_t* participants = malloc(allocator_count * sizeof(*participants));
+	if (participants == NULL)
+		ym_bench_fail("out of memory for the benchmark participants");
+
+	void** pointers = ym_bench_allocate_pointer_array(operations);
+
+	size_t participant_count = 0;
+	for (size_t allocator_index = 0; allocator_index < allocator_count; allocator_index++)
+	{
+		const ym_bench_allocator_t* allocator = ym_bench_allocator_at(allocator_index);
+		if (!select_all_allocators && strcmp(allocator->name, options->allocator_name) != 0)
+			continue;
+
+		ym_bench_run_context_t context =
+		{
+			allocator, pointers, size, operations, NULL, NULL, NULL
+		};
+		participants[participant_count].name = allocator->name;
+		participants[participant_count].context = context;
+		participant_count++;
+	}
+
+	ym_bench_run_and_report(row, benchmark, participants, participant_count,
+		repetition, options->repetitions, operations, prefault_pointers);
+
+	free(participants);
+	free(pointers);
+}
+
+/* Row 3 row: one participant per selected allocator; the context carries the
+ * random sizes and the shuffled free order, the reported size is 0. */
+static void ym_bench_run_row_three(const char* benchmark,
+	ym_bench_repetition_function repetition, const ym_bench_options_t* options,
+	int select_all_allocators, void** pointers, const size_t* random_sizes,
+	const size_t* shuffled_indices, size_t operations)
+{
+	const size_t allocator_count = ym_bench_allocator_count();
+	ym_bench_participant_t* participants = malloc(allocator_count * sizeof(*participants));
+	if (participants == NULL)
+		ym_bench_fail("out of memory for the benchmark participants");
+
+	size_t participant_count = 0;
+	for (size_t allocator_index = 0; allocator_index < allocator_count; allocator_index++)
+	{
+		const ym_bench_allocator_t* allocator = ym_bench_allocator_at(allocator_index);
+		if (!select_all_allocators && strcmp(allocator->name, options->allocator_name) != 0)
+			continue;
+
+		ym_bench_run_context_t context =
+		{
+			allocator, pointers, 0, operations, random_sizes, shuffled_indices, NULL
+		};
+		participants[participant_count].name = allocator->name;
+		participants[participant_count].context = context;
+		participant_count++;
+	}
+
+	ym_bench_run_and_report(3, benchmark, participants, participant_count,
+		repetition, options->repetitions, operations, 1);
+
+	free(participants);
 }
 
 static void ym_bench_parse_arguments(int argument_count, char** arguments, ym_bench_options_t* options)
@@ -303,129 +407,138 @@ int main(int argument_count, char** arguments)
 		"median_ns_per_op,p95_ns_per_op,minimum_ns_per_op,median_ops_per_sec,peak_rss_kb\n");
 
 	/* Row 3 precomputation, untimed: random sizes and a shuffled free
-	 * order, both fixed seeds so runs are comparable. */
+	 * order, both fixed seeds so runs are comparable. The arrays are sized
+	 * to the effective (capped) operation count of the row. */
 	const int row_three_selected =
 		ym_bench_benchmark_selected(&options, "random_lifo") ||
 		ym_bench_benchmark_selected(&options, "random_shuffled");
 	size_t* random_sizes = NULL;
 	size_t* shuffled_indices = NULL;
+	size_t row_three_operations = 0;
 	if (row_three_selected)
 	{
-		random_sizes = malloc(options.operations * sizeof(size_t));
-		shuffled_indices = malloc(options.operations * sizeof(size_t));
+		row_three_operations = ym_bench_effective_operations(options.operations,
+			YM_BENCH_ROW_THREE_CAP_SIZE);
+
+		random_sizes = malloc(row_three_operations * sizeof(size_t));
+		shuffled_indices = malloc(row_three_operations * sizeof(size_t));
 		if (random_sizes == NULL || shuffled_indices == NULL)
 			ym_bench_fail("out of memory for the row 3 precomputation");
 
 		ym_bench_random_t random;
 		ym_bench_random_seed(&random, YM_BENCH_RANDOM_SIZES_SEED);
-		for (size_t i = 0; i < options.operations; i++)
+		for (size_t i = 0; i < row_three_operations; i++)
 			random_sizes[i] = ym_bench_random_range(&random,
 				YM_BENCH_RANDOM_SIZE_MINIMUM, YM_BENCH_RANDOM_SIZE_MAXIMUM);
 
-		for (size_t i = 0; i < options.operations; i++)
+		for (size_t i = 0; i < row_three_operations; i++)
 			shuffled_indices[i] = i;
 		ym_bench_random_seed(&random, YM_BENCH_SHUFFLE_ORDER_SEED);
-		ym_bench_random_shuffle(&random, shuffled_indices, options.operations);
+		ym_bench_random_shuffle(&random, shuffled_indices, row_three_operations);
 	}
 
-	const size_t allocator_count = ym_bench_allocator_count();
-	for (size_t allocator_index = 0; allocator_index < allocator_count; allocator_index++)
+	/* Row 1: single-thread alloc, free, alloc/free cycle. The alloc and
+	 * free rows keep every object live, so their operation count is capped
+	 * by the live-byte budget; the cycle keeps one object live at a time
+	 * and is not capped. */
+	for (size_t size_index = 0; size_index < YM_BENCH_ARRAY_COUNT(row_one_sizes); size_index++)
 	{
-		const ym_bench_allocator_t* allocator = ym_bench_allocator_at(allocator_index);
-		if (!select_all_allocators && strcmp(allocator->name, options.allocator_name) != 0)
-			continue;
+		size_t size = row_one_sizes[size_index];
 
-		/* Row 1: single-thread alloc, free, alloc/free cycle. */
-		for (size_t size_index = 0; size_index < YM_BENCH_ARRAY_COUNT(row_one_sizes); size_index++)
+		if (ym_bench_benchmark_selected(&options, "alloc"))
+			ym_bench_run_row_one(1, "alloc", size, ym_bench_allocate_repetition,
+				&options, select_all_allocators,
+				ym_bench_effective_operations(options.operations, size), 1);
+		if (ym_bench_benchmark_selected(&options, "free"))
+			ym_bench_run_row_one(1, "free", size, ym_bench_free_repetition,
+				&options, select_all_allocators,
+				ym_bench_effective_operations(options.operations, size), 1);
+		if (ym_bench_benchmark_selected(&options, "alloc_free_cycle"))
+			ym_bench_run_row_one(1, "alloc_free_cycle", size,
+				ym_bench_alloc_free_cycle_repetition, &options, select_all_allocators,
+				options.operations, 0);
+	}
+
+	/* Row 2: fixed-size cache vs the system allocator, same sizes. One
+	 * participant per selected allocator plus the slab_cache column, which
+	 * only runs for --allocator=all. */
+	for (size_t size_index = 0; size_index < YM_BENCH_ARRAY_COUNT(row_two_sizes); size_index++)
+	{
+		size_t size = row_two_sizes[size_index];
+		if (!ym_bench_benchmark_selected(&options, "fixed_alloc_free"))
+			break;
+
+		size_t operations = ym_bench_effective_operations(options.operations, size);
+		void** pointers = ym_bench_allocate_pointer_array(operations);
+
+		const size_t allocator_count = ym_bench_allocator_count();
+		ym_bench_participant_t* participants =
+			malloc((allocator_count + 1) * sizeof(*participants));
+		if (participants == NULL)
+			ym_bench_fail("out of memory for the benchmark participants");
+
+		size_t participant_count = 0;
+		for (size_t allocator_index = 0; allocator_index < allocator_count; allocator_index++)
 		{
-			size_t size = row_one_sizes[size_index];
-			void** pointers = ym_bench_allocate_pointer_array(options.operations);
+			const ym_bench_allocator_t* allocator = ym_bench_allocator_at(allocator_index);
+			if (!select_all_allocators && strcmp(allocator->name, options.allocator_name) != 0)
+				continue;
+
 			ym_bench_run_context_t context =
 			{
-				allocator, pointers, size, options.operations, NULL, NULL, NULL
+				allocator, pointers, size, operations, NULL, NULL, NULL
 			};
-
-			if (ym_bench_benchmark_selected(&options, "alloc"))
-				ym_bench_run_and_report(1, "alloc", allocator->name, size, &context,
-					ym_bench_allocate_repetition, options.repetitions, options.operations);
-			if (ym_bench_benchmark_selected(&options, "free"))
-				ym_bench_run_and_report(1, "free", allocator->name, size, &context,
-					ym_bench_free_repetition, options.repetitions, options.operations);
-			if (ym_bench_benchmark_selected(&options, "alloc_free_cycle"))
-				ym_bench_run_and_report(1, "alloc_free_cycle", allocator->name, size, &context,
-					ym_bench_alloc_free_cycle_repetition, options.repetitions, options.operations);
-
-			free(pointers);
+			participants[participant_count].name = allocator->name;
+			participants[participant_count].context = context;
+			participant_count++;
 		}
 
-		/* Row 2: fixed-size cache vs the system allocator, same sizes. */
-		for (size_t size_index = 0; size_index < YM_BENCH_ARRAY_COUNT(row_two_sizes); size_index++)
+		slab_cache_t* cache = NULL;
+		if (select_all_allocators)
 		{
-			size_t size = row_two_sizes[size_index];
-			if (!ym_bench_benchmark_selected(&options, "fixed_alloc_free"))
-				break;
-
-			void** pointers = ym_bench_allocate_pointer_array(options.operations);
+			long page_size = sysconf(_SC_PAGESIZE);
+			cache = slab_cache_create("ym_bench", (size_t)page_size,
+				size, YM_BENCH_SLAB_CACHE_ALIGN, NULL, NULL);
+			if (cache == NULL)
+			{
+				fprintf(stderr, "ym_bench: slab_cache_create failed for size %zu\n", size);
+				return 1;
+			}
 
 			ym_bench_run_context_t context =
 			{
-				allocator, pointers, size, options.operations, NULL, NULL, NULL
+				NULL, pointers, size, operations, NULL, NULL, cache
 			};
-			ym_bench_run_and_report(2, "fixed_alloc_free", allocator->name, size, &context,
-				ym_bench_fixed_alloc_free_repetition, options.repetitions, options.operations);
-
-			/* The slab_cache column only runs for --allocator=all. */
-			if (select_all_allocators)
-			{
-				long page_size = sysconf(_SC_PAGESIZE);
-				slab_cache_t* cache = slab_cache_create("ym_bench", (size_t)page_size,
-					size, YM_BENCH_SLAB_CACHE_ALIGN, NULL, NULL);
-				if (cache == NULL)
-				{
-					fprintf(stderr, "ym_bench: slab_cache_create failed for size %zu\n", size);
-					return 1;
-				}
-
-				ym_bench_run_context_t slab_context =
-				{
-					NULL, pointers, size, options.operations, NULL, NULL, cache
-				};
-				ym_bench_run_and_report(2, "fixed_alloc_free", "slab_cache", size, &slab_context,
-					ym_bench_fixed_alloc_free_repetition, options.repetitions, options.operations);
-
-				slab_cache_destroy(cache);
-			}
-
-			free(pointers);
+			participants[participant_count].name = "slab_cache";
+			participants[participant_count].context = context;
+			participant_count++;
 		}
 
-		/* Row 3: random sizes 8 to 1024, LIFO and shuffled free order. */
-		if (row_three_selected)
-		{
-			void** pointers = ym_bench_allocate_pointer_array(options.operations);
+		ym_bench_run_and_report(2, "fixed_alloc_free", participants, participant_count,
+			ym_bench_fixed_alloc_free_repetition, options.repetitions, operations, 0);
 
-			if (ym_bench_benchmark_selected(&options, "random_lifo"))
-			{
-				ym_bench_run_context_t context =
-				{
-					allocator, pointers, 0, options.operations, random_sizes, shuffled_indices, NULL
-				};
-				ym_bench_run_and_report(3, "random_lifo", allocator->name, 0, &context,
-					ym_bench_random_lifo_repetition, options.repetitions, options.operations);
-			}
+		if (cache != NULL)
+			slab_cache_destroy(cache);
+		free(participants);
+		free(pointers);
+	}
 
-			if (ym_bench_benchmark_selected(&options, "random_shuffled"))
-			{
-				ym_bench_run_context_t context =
-				{
-					allocator, pointers, 0, options.operations, random_sizes, shuffled_indices, NULL
-				};
-				ym_bench_run_and_report(3, "random_shuffled", allocator->name, 0, &context,
-					ym_bench_random_shuffled_repetition, options.repetitions, options.operations);
-			}
+	/* Row 3: random sizes 8 to 1024, LIFO and shuffled free order. */
+	if (row_three_selected)
+	{
+		void** pointers = ym_bench_allocate_pointer_array(row_three_operations);
 
-			free(pointers);
-		}
+		if (ym_bench_benchmark_selected(&options, "random_lifo"))
+			ym_bench_run_row_three("random_lifo", ym_bench_random_lifo_repetition,
+				&options, select_all_allocators, pointers, random_sizes,
+				shuffled_indices, row_three_operations);
+
+		if (ym_bench_benchmark_selected(&options, "random_shuffled"))
+			ym_bench_run_row_three("random_shuffled", ym_bench_random_shuffled_repetition,
+				&options, select_all_allocators, pointers, random_sizes,
+				shuffled_indices, row_three_operations);
+
+		free(pointers);
 	}
 
 	free(random_sizes);
