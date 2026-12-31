@@ -2,6 +2,7 @@
 
 #include "ymalloc.h"
 
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -347,6 +348,62 @@ void test_CacheCreate_Align64Object40Constructor_Footprint64(void)
 	ym_cache_destroy(cache);
 }
 
+/* Bookkeeping for the remote-free half of the reap bounce test. */
+static ym_cache_t* g_reapBounceCache;
+static void* g_reapBounceObject;
+
+static void* reapBounceRemoteThread(void* value)
+{
+	(void)value;
+	ym_cache_free(g_reapBounceCache, g_reapBounceObject);
+	ym_thread_flush();
+	return NULL;
+}
+
+void test_CacheReap_FullSlabWithRemoteFree_ReturnsSlabToActiveList(void)
+{
+	// Arrange: object 1024 gives 64 objects per slab; 65 allocations push
+	// the first slab onto the full list
+	ym_cache_t* cache = ym_cache_create("reap-bounce", 1024, 0, NULL, NULL);
+	TEST_ASSERT_NOT_NULL(cache);
+
+	void* objects[65];
+	for (int index = 0; index < 65; index++)
+	{
+		objects[index] = ym_cache_alloc(cache);
+		TEST_ASSERT_NOT_NULL(objects[index]);
+	}
+
+	ym_slab_t* first_slab = ym_slab_of(ym_segment_of(objects[0]), objects[0]);
+	TEST_ASSERT_EQUAL_INT(1, first_slab->in_full);
+
+	// Act: another thread frees one object of the first slab and flushes
+	g_reapBounceCache = cache;
+	g_reapBounceObject = objects[0];
+	pthread_t thread;
+	TEST_ASSERT_EQUAL_INT(0, pthread_create(&thread, NULL, reapBounceRemoteThread, NULL));
+	void* join_result;
+	TEST_ASSERT_EQUAL_INT(0, pthread_join(thread, &join_result));
+
+	ym_cache_reap(cache);
+
+	// Assert: the slab left the full list and sits on the active list
+	TEST_ASSERT_EQUAL_INT(0, first_slab->in_full);
+	int on_active = 0;
+	ym_heap_t* heap = ym_heap_thread();
+	for (ym_slab_t* slab = heap->queues[first_slab->class_index].active; slab != NULL; slab = slab->next)
+	{
+		if (slab == first_slab)
+			on_active = 1;
+	}
+	TEST_ASSERT_TRUE(on_active);
+
+	/* objects[0] was freed by the remote thread; free the rest */
+	for (int index = 1; index < 65; index++)
+		ym_cache_free(cache, objects[index]);
+	ym_cache_destroy(cache);
+}
+
 void run_cache_tests(void)
 {
 	RUN_TEST(test_CacheCreate_ValidParameters_ReturnsCache);
@@ -364,4 +421,5 @@ void run_cache_tests(void)
 	RUN_TEST(test_CacheCreate_256Caches_257thReturnsNull);
 	RUN_TEST(test_CacheDestroy_ReusesClassIndex);
 	RUN_TEST(test_CacheCreate_Align64Object40Constructor_Footprint64);
+	RUN_TEST(test_CacheReap_FullSlabWithRemoteFree_ReturnsSlabToActiveList);
 }

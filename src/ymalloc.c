@@ -59,6 +59,7 @@ YM_HOT void ym_free(void* pointer)
 	if (YM_LIKELY(ym_atomic_load_relaxed(&slab->owner) == heap))
 	{
 		assert(slab->link_offset == 0);
+		assert(slab->used > 0); /* catches double frees in debug builds */
 		ym_block_t* block = pointer;
 		block->next = slab->local_free;
 		slab->local_free = block;

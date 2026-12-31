@@ -145,6 +145,12 @@ ym_heap_t* ym_heap_bind(void);
 /* Moves notified full slabs back to the front of their active lists (section 6.3). */
 void ym_heap_drain_notified(ym_heap_t* heap);
 
+/* Exit/reap paths: after a collect, a full slab may hold free blocks whose
+ * notification was never drained. When the slab is not retired, in_full and
+ * free != NULL, move it off the full list, unwatch it and push it at the
+ * front of the active list. Otherwise a no-op. Owner thread only. */
+void ym_heap_unfull_if_free(ym_heap_t* heap, ym_slab_t* slab);
+
 /* Malloc slow path for strategy A: collect, refill, watch, new slab (section 5.3). */
 void* ym_heap_allocate_slow(ym_heap_t* heap, unsigned class_index);
 

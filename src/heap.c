@@ -320,8 +320,27 @@ static void heap_exit_walk_list(ym_heap_t* heap, ym_slab_t** list)
 		ym_slab_collect(slab);
 		if (slab->used == 0 && ym_slab_can_retire(slab))
 			ym_heap_retire_slab(heap, slab);
+		else
+			ym_heap_unfull_if_free(heap, slab);
 		slab = next;
 	}
+}
+
+/* Exit/reap bounce-back (section 6.3): a collected full slab whose free
+ * list is no longer empty belongs on the active list, even when no
+ * notification is pending. Owner thread only. */
+void ym_heap_unfull_if_free(ym_heap_t* heap, ym_slab_t* slab)
+{
+	assert(heap != NULL);
+	assert(slab != NULL);
+
+	if (!slab->in_full || slab->free == NULL)
+		return;
+
+	ym_heap_queue_remove(heap, &heap->queues[slab->class_index].full, slab, slab->class_index);
+	slab->in_full = 0;
+	ym_slab_unwatch(slab);
+	ym_heap_queue_push_front(heap, &heap->queues[slab->class_index].active, slab, slab->class_index);
 }
 
 /* Thread-exit destructor (section 7): flush, drain, collect and retire
@@ -341,12 +360,14 @@ static void heap_thread_exit(void* value)
 		heap_exit_walk_list(heap, &heap->queues[class_index].full);
 	}
 
+	/* pthread_setspecific may allocate on some platforms; the heap must
+	 * never be both in the pool and in this thread's slot. */
+	ym_thread_slot_set(NULL);
+
 	ym_lock_acquire(&pool_lock);
 	heap->pool_next = pool_head;
 	pool_head = heap;
 	ym_lock_release(&pool_lock);
-
-	ym_thread_slot_set(NULL);
 }
 
 /* Moves every slab on the notified list back to the front of its class's

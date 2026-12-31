@@ -166,6 +166,8 @@ static void cache_reap_list(ym_heap_t* heap, ym_slab_t** list)
 		ym_slab_collect(slab);
 		if (slab->used == 0 && ym_slab_can_retire(slab))
 			ym_heap_retire_slab(heap, slab);
+		else
+			ym_heap_unfull_if_free(heap, slab);
 		slab = next_slab;
 	}
 }
@@ -178,6 +180,8 @@ void ym_cache_reap(ym_cache_t* cache)
 	ym_heap_t* heap = ym_heap_thread();
 	if (heap == &ym_empty_heap)
 		return;
+
+	ym_heap_drain_notified(heap);
 
 	unsigned class_index = cache->class_index;
 	cache_reap_list(heap, &heap->queues[class_index].active);
