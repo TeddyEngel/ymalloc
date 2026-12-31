@@ -115,6 +115,7 @@ ym_add_stress_test(stress_malloc_producer_consumer)
 ym_add_stress_test(stress_malloc_thread_churn)
 ym_add_stress_test(stress_thread_slot_initialize_race)
 ym_add_stress_test(stress_remote_batching)
+ym_add_stress_test(stress_remote_concurrent)
 
 add_executable(ym_bench
   benchmarks/ym_bench.c
