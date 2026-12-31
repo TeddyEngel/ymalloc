@@ -8,6 +8,9 @@
 #include "platform/thread.h"
 #include "segment.h"
 #include "size_class.h"
+#if YM_TRACE
+#include "trace.h"
+#endif
 #include "ym_slab.h"
 
 /* Heap data structures (docs/DESIGN.md section 4). One heap per thread;
@@ -99,6 +102,9 @@ typedef struct ym_heap_s
 	_Atomic(ym_slab_t*) notified_slabs;        /* MPSC stack of full slabs that received a remote free */
 	struct ym_heap_s* pool_next;               /* heap pool link, under the pool lock */
 	uint64_t thread_identifier;                /* for debugging and asserts */
+#if YM_TRACE
+	ym_trace_buffer_t trace;                   /* per-thread trace buffer (docs/DESIGN.md 13.2); owner thread appends, full buffers flush under the global trace lock */
+#endif
 } ym_heap_t;
 
 /* Class descriptors, filled by ym_heap_library_initialize (section 4.3). */
