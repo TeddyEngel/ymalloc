@@ -469,7 +469,7 @@ typedef struct ym_trace_record_s
 	uint64_t pointer;         /* result for allocations (0 on failure), argument for free */
 	uint64_t argument;        /* realloc: old pointer; aligned: alignment; else 0 */
 	uint64_t size;            /* requested size (calloc: count * size); free: 0 */
-	uint32_t thread;          /* small thread number, 1, 2, ... in order of first record */
+	uint32_t thread;          /* small thread number, 1, 2, ... per heap in order of first record; 0 for threads without a heap */
 	uint8_t operation;        /* YM_TRACE_MALLOC 1, FREE 2, REALLOC 3, CALLOC 4, ALIGNED 5 */
 	uint8_t padding[3];
 } ym_trace_record_t;
@@ -480,7 +480,9 @@ The format lives in `src/trace_format.h`, shared by the recorder and the tools.
 ### 13.2 Recorder (`src/trace.c`, built only with `YM_TRACE`)
 
 - Each heap owns a buffer of `YM_TRACE_BUFFER_RECORDS` (4096) records, reserved with `ym_os_reserve_aligned` when the heap is created; the owner thread appends without locks. Threads without a heap (`&ym_empty_heap`) append to one global buffer under a lock.
-- A full buffer is flushed with `write(2)` to the trace file under the global trace lock. The file is opened lazily with `open(2)` from the `YM_TRACE_FILE` environment variable (`getenv` does not allocate); no file means recording is off. The header is written by the first flush.
+- A full buffer is flushed with `write(2)` to the trace file under the global trace lock. The file is opened lazily with `open(2)` from the `YM_TRACE_FILE` environment variable (`getenv` does not allocate); no file means recording is off. A flush writes the header first when the file offset is still 0.
+- Each heap buffer takes a thread number from an atomic counter at its first record; records in the global buffer carry thread 0.
+- `ym_realloc`, `ym_calloc` and the aligned functions call untraced internal bodies of malloc and free, so one public call produces exactly one record.
 - Thread exit flushes the heap's buffer; a `__attribute__((destructor))` flushes the global buffer and the calling thread's buffer at process exit.
 - The public entry points in `ymalloc.c` call `ym_trace_record(operation, pointer, argument, size)` after the operation, inside `#if YM_TRACE` only, so default builds carry no trace code.
 
