@@ -1,6 +1,6 @@
 # ymalloc plan
 
-Status: AGREED (v3). Decisions are in section 10. Session 0 is in progress.
+Status: AGREED (v3). Decisions are in section 10. Session 0 is done; session 1 is in progress. The implementation spec is `docs/DESIGN.md`.
 
 ## 1. Goal
 
@@ -39,7 +39,7 @@ You asked which arrangement is the most efficient. I compared three:
 | Memory held per thread | up to 2 magazines x classes x threads, stranded | only partly used slabs | partly used slabs + bounded remote batches |
 | Returning memory to the OS | hard, free objects sit in magazines | easy, an empty slab is really empty | easy |
 
-Bonwick magazines win only on cross-thread frees, and they pay for it with scattered objects, a lock on local free-heavy phases and memory that is hard to give back. The thread-owned design matches or beats them everywhere else but pays an atomic per cross-thread free. The hybrid keeps mimalloc's local path and applies the magazine idea where it helps: a thread collects objects it frees on behalf of other threads in small per-destination magazines and hands a whole magazine back with one CAS (snmalloc does something similar with message queues). There is no depot; its balancing job is done by the remote-free lists and by adopting abandoned slabs.
+Bonwick magazines win only on cross-thread frees, and they pay for it with scattered objects, a lock on local free-heavy phases and memory that is hard to give back. The thread-owned design matches or beats them everywhere else but pays an atomic per cross-thread free. The hybrid keeps mimalloc's local path and applies the magazine idea where it helps: a thread collects objects it frees on behalf of other threads in small per-destination magazines and hands a whole magazine back with one CAS (snmalloc does something similar with message queues). There is no depot; its balancing job is done by the remote-free lists and by heap adoption when threads exit.
 
 The classic magazine/depot layer comes back as strategy C in section 2.9, used only by the classes where it wins.
 
@@ -57,7 +57,7 @@ The classic magazine/depot layer comes back as strategy C in section 2.9, used o
                        full batch -> one CAS onto the slab's remote-free list
                                  |  (slab free list empty)
   [3] Slab layer       collect remote frees (one atomic exchange), else next slab of the class,
-                       else adopt an abandoned slab, else carve a new slab from a segment
+                       else carve a new slab from one of the heap's segments
                                  |
   [4] Segment layer    4 MiB-aligned segments reserved from the OS, global segment map,
                        medium objects as runs of pages inside a segment
@@ -94,7 +94,7 @@ A separate `local_free` list (merged into `free` on the slow path) keeps the "sl
 - `remote_free` is a multi-producer, single-consumer stack. The owner takes the entire list with one atomic exchange, so it never pops single nodes and ABA cannot happen.
 - The owner collects `remote_free` when `free` and `local_free` are empty, before moving to another slab.
 - `used` counts objects that are allocated or sitting in someone's remote batch, so a slab cannot be released while frees to it are still in flight.
-- When a thread exits it flushes its remote batches and marks its slabs abandoned. Remote frees keep landing on those slabs. A thread that needs a slab of that class adopts an abandoned one (atomic owner swap) before creating a new one.
+- When a thread exits it flushes its remote batches and its heap goes to a pool; the next new thread adopts the heap as a whole. Remote frees keep landing on its slabs meanwhile.
 - Fixed-size caches (`ym_cache_create`) get their own slabs per thread through the same machinery. Objects keep their constructed state across free and reuse; the constructor runs when a slab is carved and the destructor when a slab is released.
 
 ### 2.4 Size classes (session 2)

@@ -1,0 +1,302 @@
+# ymalloc core design (sessions 1 and 2)
+
+This is the implementation spec. `PLAN.md` says what we build and why; this file says exactly how. Every task refers to the sections here. If code and this file disagree, one of them gets fixed in the same commit.
+
+## 1. Constants
+
+| Name | Value | Meaning |
+|---|---|---|
+| `YM_SEGMENT_SHIFT` | 22 | segments are 4 MiB and 4 MiB aligned |
+| `YM_SLAB_SHIFT` | 16 | slabs are 64 KiB |
+| `YM_SLABS_PER_SEGMENT` | 64 | slab 0 holds the segment header, slabs 1 to 63 hold objects |
+| `YM_SMALL_SIZE_MAXIMUM` | 8192 | largest small class (session 1) |
+| `YM_DIRECT_SIZE_MAXIMUM` | 1024 | sizes up to here use the direct table |
+| `YM_DIRECT_COUNT` | 129 | `(1024 + 7) / 8 + 1` |
+| `YM_SMALL_CLASS_COUNT` | 33 | see section 2 |
+| `YM_CACHE_LIMIT` | 256 | maximum live `ym_cache_t` objects |
+| `YM_CLASS_LIMIT` | 289 | small classes plus cache classes |
+| `YM_CACHE_LINE` | 128 on Apple arm64, 64 elsewhere | |
+
+The 16 KiB OS page divides 64 KiB slabs and 4 MiB segments, so slab and segment boundaries are page boundaries on every supported system. Only the first OS page of slab 0 (the header) is touched; the rest of slab 0 is never written, so it costs address space but no memory.
+
+## 2. Size classes
+
+Small classes, in bytes:
+
+```
+8, 16, 32, 48, 64, 80, 96, 112, 128,
+160, 192, 224, 256, 320, 384, 448, 512,
+640, 768, 896, 1024, 1280, 1536, 1792, 2048,
+2560, 3072, 3584, 4096, 5120, 6144, 7168, 8192
+```
+
+- Every class of 16 bytes or more is a multiple of 16, so every pointer for a request of 9 bytes or more is 16-byte aligned (what Apple's malloc guarantees). Class 8 is 8-byte aligned, which is enough for any object of 8 bytes or less.
+- Request size 0 is treated as 1.
+- `ym_size_class_of(size)` for `size <= 1024` reads `ym_direct_class[(size + 7) >> 3]` (a 129-entry `uint8_t` table generated at startup or compile time). Above 1024 it computes the class from the highest set bit: four classes per power of two.
+- `ym_size_class_size(class_index)` returns the class size.
+- Session 3's optimizer may replace this table. Everything else uses the functions, never the literal sizes.
+
+## 3. Memory layout
+
+### 3.1 Segment
+
+A segment is 4 MiB, reserved from the OS aligned to 4 MiB through the platform layer. Slab 0 starts with the header:
+
+```c
+typedef struct ym_segment_s
+{
+	struct ym_heap_s* heap;               /* owning heap, never changes in session 1 */
+	struct ym_segment_s* next;            /* heap's segment list, owner thread only */
+	uint32_t free_slab_count;             /* owner thread only */
+	uint64_t free_slab_mask;              /* bit i set = slab i unused; bit 0 always clear; owner thread only */
+	ym_slab_t slabs[YM_SLABS_PER_SEGMENT];/* slabs[0] is unused padding so the index math stays simple */
+} ym_segment_t;
+```
+
+Pointer to segment: `(ym_segment_t*)((uintptr_t)pointer & ~(YM_SEGMENT_SIZE - 1))`.
+Pointer to slab: `&segment->slabs[((uintptr_t)pointer - (uintptr_t)segment) >> YM_SLAB_SHIFT]`.
+
+### 3.2 Slab metadata
+
+Slab metadata lives in the segment header, never inside the slab, so object memory starts at the slab boundary and is aligned to 64 KiB.
+
+```c
+typedef struct ym_block_s
+{
+	struct ym_block_s* next;
+} ym_block_t;
+
+typedef struct ym_slab_s
+{
+	/* hot: owner thread only */
+	ym_block_t* free;                 /* allocation pops from here */
+	ym_block_t* local_free;           /* owner frees push here, moved to free on the slow path */
+	uint32_t used;                    /* objects handed out and not yet collected back, includes remote frees in flight */
+	uint32_t capacity;                /* objects carved so far (bump pointer) */
+	uint32_t reserved;                /* objects that fit in the slab */
+	uint32_t object_size;             /* class size, including any link padding */
+	uint32_t link_offset;             /* offset of the free-list link inside a free object, 0 for malloc classes */
+	uint16_t class_index;
+	uint8_t strategy;                 /* YM_STRATEGY_A, _B or _C, see section 8 */
+	uint8_t in_full;                  /* 1 when on the heap's full list, owner thread only */
+	struct ym_heap_s* owner;          /* written once when the slab is initialised; read by any thread, see 5.1 */
+	char* start;                      /* first object */
+	struct ym_slab_s* next;           /* heap class list, owner thread only */
+	struct ym_slab_s* previous;
+	/* shared */
+	_Atomic(uintptr_t) remote_free;   /* MPSC stack of blocks, low 2 bits are the notify state (section 6) */
+	struct ym_slab_s* notify_next;    /* link in heap->notified_slabs, written by the single notifier, see 6.3 */
+} ym_slab_t;
+```
+
+All block pointers are at least 8-byte aligned, so the low 2 bits of `remote_free` are free for the state.
+
+### 3.3 Free-list links
+
+A free block stores the next pointer at `block + link_offset`. For malloc classes `link_offset` is 0 and the fast paths hardcode that. Caches with a constructor (section 9) use `link_offset = round_up(object_size, 8)` and an object footprint of `link_offset + 8`, so the link never overwrites constructed state.
+
+## 4. Heap
+
+One heap per thread. Heaps are never unmapped; when a thread exits its heap goes to a global pool and the next new thread adopts it (section 7).
+
+```c
+typedef struct ym_class_queue_s
+{
+	ym_slab_t* active;     /* slabs that may have free blocks; head is the current slab */
+	ym_slab_t* full;       /* slabs with no free blocks; remote frees bring them back through notification */
+} ym_class_queue_t;
+
+typedef struct ym_heap_s
+{
+	ym_slab_t* direct[YM_DIRECT_COUNT];        /* size -> current slab for sizes <= 1024; never NULL */
+	ym_class_queue_t queues[YM_CLASS_LIMIT];
+	ym_remote_cache_t remote_cache;            /* section 6.2 */
+	ym_segment_t* segments;                    /* segments this heap carves slabs from */
+	_Atomic(ym_slab_t*) notified_slabs;        /* MPSC stack of full slabs that received a remote free */
+	struct ym_heap_s* pool_next;               /* heap pool link, under the pool lock */
+	uint64_t thread_identifier;                /* for debugging and asserts */
+} ym_heap_t;
+```
+
+### 4.1 Empty heap and empty slab
+
+A static `ym_empty_slab` has `free == NULL` and `reserved == 0`. A static, read-only `ym_empty_heap` has every `direct` entry pointing at `ym_empty_slab`. A new thread's TLS heap pointer starts at `&ym_empty_heap`. The malloc fast path therefore never tests for NULL: it pops from the empty slab, finds `free == NULL`, and enters the slow path, which sees `heap == &ym_empty_heap` and binds a real heap first.
+
+### 4.2 Direct table maintenance
+
+`direct[i]` must always point at the head of `queues[class].active` for the class of size `8 * i` (or at `ym_empty_slab` when the list is empty). Whenever the head of an active list for a class at or below 1024 bytes changes, the code updates every direct entry whose size maps to that class. Write one function, `heap_update_direct(heap, class_index)`, and call it from every place that changes a list head.
+
+## 5. Fast paths
+
+### 5.1 malloc (sizes up to 1024)
+
+```c
+ym_heap_t* heap = ym_thread_heap();
+ym_slab_t* slab = heap->direct[(size + 7) >> 3];
+ym_block_t* block = slab->free;
+if (YM_UNLIKELY(block == NULL))
+	return ym_malloc_slow(heap, size);
+slab->free = block->next;
+slab->used++;
+return block;
+```
+
+Sizes above 1024 compute the class, take `heap->queues[class].active` (empty slab if NULL), then the same pop.
+
+### 5.2 free
+
+```c
+ym_segment_t* segment = ym_segment_of(pointer);
+ym_slab_t* slab = ym_slab_of(segment, pointer);
+ym_heap_t* heap = ym_thread_heap();
+if (YM_LIKELY(slab->owner == heap))
+{
+	ym_block_t* block = pointer;
+	block->next = slab->local_free;
+	slab->local_free = block;
+	if (YM_UNLIKELY(--slab->used == 0) || YM_UNLIKELY(slab->in_full))
+		ym_free_local_slow(heap, slab);
+	return;
+}
+ym_free_remote(heap, slab, pointer);
+```
+
+`slab->owner` is read with a relaxed load. It is written once, with a release store, when the slab is initialised by its owner, before any pointer into the slab is handed out, and a pointer can only reach another thread through some synchronising operation of the program, so the reader always sees the final value.
+
+Session 1 only handles pointers from ymalloc. Foreign pointers are session 4.
+
+## 6. Cross-thread frees
+
+### 6.1 Remote push
+
+`ym_slab_remote_push(slab, first, last, count)` pushes a chain of `count` blocks (already linked first to last through `link_offset`) with one CAS:
+
+```c
+uintptr_t old_value = atomic_load_explicit(&slab->remote_free, memory_order_relaxed);
+for (;;)
+{
+	uintptr_t state = old_value & YM_NOTIFY_MASK;
+	ym_block_t* old_head = (ym_block_t*)(old_value & ~YM_NOTIFY_MASK);
+	link(last, old_head);
+	uintptr_t new_state = (state == YM_NOTIFY_WATCH) ? YM_NOTIFY_BUSY : state;
+	uintptr_t new_value = (uintptr_t)first | new_state;
+	/* release: publishes the block contents and links to the owner's acq_rel exchange in collect */
+	if (atomic_compare_exchange_weak_explicit(&slab->remote_free, &old_value, new_value,
+			memory_order_release, memory_order_relaxed))
+	{
+		if (state == YM_NOTIFY_WATCH)
+			notify_owner(slab);           /* 6.3 */
+		return;
+	}
+}
+```
+
+ABA cannot happen: producers only push, and the single consumer (the owner) never pops one node; it takes the whole list with an exchange, so a producer's expected value can only be stale in a way that makes its CAS fail.
+
+### 6.2 Remote cache (remote magazines)
+
+Each heap has a direct-mapped cache of 16 open batches:
+
+```c
+typedef struct ym_remote_batch_s
+{
+	ym_slab_t* slab;       /* NULL when the entry is empty */
+	ym_block_t* first;
+	ym_block_t* last;
+	uint32_t count;
+} ym_remote_batch_t;
+
+typedef struct ym_remote_cache_s
+{
+	ym_remote_batch_t batches[YM_REMOTE_BATCH_COUNT];   /* 16 */
+} ym_remote_cache_t;
+```
+
+- Entry index: `((uintptr_t)slab >> 7) % YM_REMOTE_BATCH_COUNT` (slab metadata structs are smaller than 128 bytes but this spreads neighbours well enough; the benchmark decides).
+- `ym_free_remote(heap, slab, pointer)`: if the entry holds this slab, prepend the block (the block becomes `first`; `last` stays). Otherwise flush the entry (if not empty) and start a new batch with this block. If `count` reaches `YM_REMOTE_BATCH_LIMIT` (32), flush.
+- Flush = `ym_slab_remote_push(slab, first, last, count)` and clear the entry.
+- `ym_remote_cache_flush_all(heap)` runs on every malloc slow path, on thread exit, and from `ym_thread_flush()` (public, for tests and long-idle threads).
+- If the freeing thread has no heap yet (`ym_empty_heap`), skip the cache and push the single block directly.
+- `slab->used` is untouched by remote frees; the owner subtracts the collected count (6.4). So a slab can never be retired while blocks for it sit in some thread's batch.
+
+### 6.3 Full-slab notification
+
+A slab on the owner's full list is not visited by malloc, so a remote free must tell the owner. State in the low bits of `remote_free`:
+
+| Value | Name | Meaning |
+|---|---|---|
+| 0 | `YM_NOTIFY_NONE` | owner will see remote frees during normal collection |
+| 1 | `YM_NOTIFY_WATCH` | slab is on the full list; the next pusher must notify |
+| 2 | `YM_NOTIFY_BUSY` | a pusher is notifying right now |
+
+- Owner moving a slab to its full list: CAS `remote_free` from exactly `(0 | NONE)` to `(0 | WATCH)`. If the CAS fails (blocks arrived, or BUSY), do not move it; collect instead.
+- Pusher seeing WATCH: its CAS stores BUSY (6.1). Then `notify_owner`:
+  1. `heap = atomic_load(&slab->owner, acquire)`.
+  2. `slab->notify_next = head`, then CAS-push the slab onto `heap->notified_slabs` (release on success, relaxed on failure; loop re-reads head and rewrites `notify_next`).
+  3. CAS `remote_free` state from BUSY to NONE, keeping the pointer bits (release).
+- Owner, on every malloc slow path: `list = atomic_exchange(&heap->notified_slabs, NULL, acquire)`. For each slab (read `notify_next` before touching it): if `in_full`, move it to the front of its class's active list and clear `in_full`.
+- The owner never retires (6.5) a slab whose state is BUSY. A pusher in BUSY state still writes to the slab's `remote_free`.
+- When the owner takes a slab off the full list for any other reason (a local free into it), it clears `in_full` and CASes the state from WATCH to NONE, keeping the pointer bits. If the state is BUSY the CAS fails and nothing more is needed: the pusher finishes and the stale entry in `notified_slabs` is harmless.
+- Retiring a slab clears `in_full`. Processing an entry from `notified_slabs` whose slab is not `in_full` (already moved back, or retired and reused) does nothing.
+- A slab is in `notified_slabs` at most once. Only the WATCH to BUSY transition pushes it, only the owner sets WATCH, and WATCH is set only inside the malloc slow path after that same call has drained `notified_slabs` (the drain is the first thing the slow path does). So any earlier entry for the slab has been popped before the slab can be watched again, and `notify_next` is never overwritten while the slab is still in the list.
+
+### 6.4 Collect
+
+`ym_slab_collect(slab)`, owner only:
+
+1. If `atomic_load(&slab->remote_free, relaxed)` has no pointer bits, skip to step 3.
+2. CAS loop replacing the value with `(0 | state)` (keep the state bits), `memory_order_acq_rel` on success, `acquire` on failure. Walk the taken chain, counting blocks; stop with an assert if the count exceeds `slab->reserved` (corrupted list or double free). Append the chain to `local_free` and subtract the count from `used`.
+3. If `free == NULL`, move `local_free` to `free`. If both are non-NULL, leave `local_free` alone (keeps this O(1)).
+
+### 6.5 Retire
+
+When `used` reaches 0 in the owner (local free or after collect), and the state is not BUSY, and the slab is not the only active slab of its class, the slab is removed from its class list and returned to its segment's free mask. Keeping the last slab of a class avoids thrashing on alloc/free cycles. Memory return to the OS is session 4.
+
+## 7. Thread lifecycle and the heap pool
+
+- `ym_thread_heap()` reads the TLS slot chosen in session 1's TLS benchmark (`docs/TLS.md` records the result).
+- Binding: the malloc slow path, seeing `&ym_empty_heap`, takes the pool lock; if the pool has a heap, pops it, otherwise allocates a new heap from the metadata allocator (platform `mmap`, never freed). Then it stores the heap in TLS and registers the thread-exit destructor (`pthread_key_create` once, `pthread_setspecific` per thread).
+- Thread exit: flush the remote cache, process `notified_slabs`, collect every slab, retire empty slabs, then push the heap onto the pool and set TLS back to `&ym_empty_heap` (frees during later destructors then go through the remote path, which is correct because the heap now belongs to the pool).
+- Adoption needs no per-slab work: slabs keep `owner == heap`, and the heap pointer moves to the new thread. Remote frees into a pooled heap's full slabs still notify `heap->notified_slabs`; the adopter processes them on its first slow path.
+- `free` from a thread whose heap is `&ym_empty_heap` takes the remote path (owner never equals the empty heap).
+
+## 8. Per-class strategies
+
+The strategy byte lives in `ym_slab_t`. Session 1 builds only strategy A, but the field exists and `ym_free_remote` switches on it, with B and C cases that abort with a clear message until session 2.
+
+- **A** (default): sections 5 to 7.
+- **B** (shared slabs, session 2): real slabs have `owner = &ym_shared_owner`, a sentinel no thread ever holds. Each heap has, for a class using B, a per-heap pseudo-slab (a `ym_slab_t` inside the heap, not in a segment) whose `free` list is a small cache of blocks taken from the shared slabs under the class lock. The malloc fast path is unchanged because it only sees a slab with a free list. Free of a B object always reaches `ym_free_remote`, which pushes onto the heap's pseudo-slab and, past a limit, returns a batch to the shared slab under the lock.
+- **C** (magazines and depot, session 2): same pseudo-slab trick. The pseudo-slab's `free` list is the loaded magazine; frees push onto a second chain (the "previous" magazine); full magazines go to a per-class depot (lock-protected stack of chains), empty ones come back from it. Real slabs are owned by `&ym_depot_owner`.
+
+Because B and C reuse the pseudo-slab shape, the fast paths in section 5 never branch on the strategy.
+
+## 9. Fixed-size caches
+
+`ym_cache_create(name, object_size, align, constructor, destructor)`:
+
+- Takes a free cache class index (`YM_SMALL_CLASS_COUNT` up to `YM_CLASS_LIMIT - 1`) under a global lock and fills `ym_class_descriptors[index]`: object size rounded up to `max(align, 8)`, link offset (3.3), constructor, destructor, name copy (fixed 32-byte buffer, truncated).
+- Session 1 limit: footprint at most 8192 bytes and `align` at most 4096; larger requests return NULL.
+- `ym_cache_alloc(cache)` and `ym_cache_free(cache, object)` use `heap->queues[cache->class_index]` with the same slab code, honouring `link_offset`.
+- The constructor runs when a block is carved from the bump region (first use). Freed objects keep their constructed state. The destructor runs on every carved block when a slab is retired or the cache is destroyed.
+- `ym_cache_reap(cache)`: in the calling thread's heap, retire every slab of the cache with `used == 0`, running destructors. Other threads' empty slabs are reaped by those threads (documented limitation).
+- `ym_cache_destroy(cache)`: requires that all objects have been freed and that no other thread uses the cache any more. Each heap's slabs of that class are released at the heap's next slow path or exit; the class index is reused only after that (a per-class generation counter checked on the slow path).
+- `ym_free` must not be called on cache objects (assert in debug builds).
+
+## 10. Platform layer
+
+`src/platform/` provides, and core code uses nothing else:
+
+```c
+size_t ym_os_page_size(void);
+void* ym_os_reserve_aligned(size_t size, size_t alignment);   /* returns NULL on failure, memory is zeroed and committed */
+void ym_os_release(void* address, size_t size);
+void ym_lock_initialize(ym_lock_t* lock);
+void ym_lock_acquire(ym_lock_t* lock);
+void ym_lock_release(ym_lock_t* lock);
+```
+
+`ym_lock_t` is `os_unfair_lock` on macOS and a `pthread_mutex_t` elsewhere (a futex lock can come later if benchmarks ask for it). `src/platform/atomic.h` wraps `<stdatomic.h>`. `src/ym_common.h` holds `YM_LIKELY`, `YM_UNLIKELY`, `YM_HOT`, `YM_COLD`, `YM_NOINLINE`, `YM_INLINE`, `YM_CACHE_LINE`, `YM_ALIGNED(n)`.
+
+## 11. Testing hooks
+
+To make internal state testable without exposing it in the public header, `src/ym_internal.h` declares internal functions, and unit tests include it. Tests for concurrent code live in `tests/stress/` as standalone programs that exit non-zero on failure and print one `OK` line on success.
