@@ -1,6 +1,7 @@
 #include "large.h"
 
 #include <stdint.h>
+#include <string.h>
 
 #include "platform/atomic.h"
 #include "platform/lock.h"
@@ -81,7 +82,10 @@ static void large_release_list_add(large_release_list_t* list, ym_segment_t* reg
 	list->count++;
 }
 
-void* ym_large_allocate(size_t size)
+/* Shared body of ym_large_allocate and ym_large_allocate_zeroed. When the
+ * region comes from the large cache, *from_cache is set to a nonzero value;
+ * freshly reserved regions are zeroed by the OS and leave it zero. */
+static void* large_allocate(size_t size, int* from_cache)
 {
 	size_t page_size = ym_os_page_size();
 
@@ -106,6 +110,8 @@ void* ym_large_allocate(size_t size)
 		/* The reused region is not zeroed; only the requested size changes. */
 		region->large_requested_size = size;
 		ym_lock_release(&large_cache_lock);
+		if (from_cache != NULL)
+			*from_cache = 1;
 		return (char*)region + page_size;
 	}
 	ym_lock_release(&large_cache_lock);
@@ -127,7 +133,23 @@ void* ym_large_allocate(size_t size)
 	 * that sees the pointer sees a fully published header (DESIGN 12.2). */
 	ym_atomic_store_release(&header->slabs[0].owner, NULL);
 
+	if (from_cache != NULL)
+		*from_cache = 0;
 	return (char*)region + page_size;
+}
+
+void* ym_large_allocate(size_t size)
+{
+	return large_allocate(size, NULL);
+}
+
+void* ym_large_allocate_zeroed(size_t size)
+{
+	int from_cache = 0;
+	void* pointer = large_allocate(size, &from_cache);
+	if (pointer != NULL && from_cache != 0)
+		memset(pointer, 0, size);
+	return pointer;
 }
 
 void ym_large_free(ym_segment_t* region)

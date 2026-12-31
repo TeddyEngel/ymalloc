@@ -13,6 +13,16 @@ void* ym_malloc(size_t size);
 /* Frees a pointer returned by ym_malloc. NULL is ignored. */
 void ym_free(void* pointer);
 
+/* Bytes the caller may use at pointer (docs/DESIGN.md 12.4): the size class
+ * size for heap blocks, large_region_size - page_size for large regions, and
+ * 0 for NULL. */
+size_t ym_usable_size(const void* pointer);
+
+/* Allocates count * size bytes, zeroed (docs/DESIGN.md 12.4). Returns NULL
+ * and sets errno to ENOMEM when the product overflows size_t or the OS
+ * refuses memory. */
+void* ym_calloc(size_t count, size_t size);
+
 /* Flushes the calling thread's remote free cache. */
 void ym_thread_flush(void);
 

@@ -1,6 +1,8 @@
 #include "ymalloc.h"
 
 #include <assert.h>
+#include <errno.h>
+#include <string.h>
 
 #include "heap.h"
 #include "large.h"
@@ -69,6 +71,33 @@ YM_HOT void ym_free(void* pointer)
 		return;
 	}
 	ym_heap_free_remote(heap, slab, pointer);
+}
+
+size_t ym_usable_size(const void* pointer)
+{
+	if (pointer == NULL)
+		return 0;
+	ym_segment_t* segment = ym_segment_of(pointer);
+	ym_slab_t* slab = ym_slab_of(segment, pointer);
+	if (slab->strategy == YM_KIND_LARGE)
+		return ym_large_usable_size(segment);
+	return slab->object_size;
+}
+
+void* ym_calloc(size_t count, size_t size)
+{
+	size_t total;
+	if (__builtin_mul_overflow(count, size, &total))
+	{
+		errno = ENOMEM;
+		return NULL;
+	}
+	if (total > YM_MEDIUM_SIZE_MAXIMUM)
+		return ym_large_allocate_zeroed(total);
+	void* pointer = ym_malloc(total);
+	if (pointer != NULL)
+		memset(pointer, 0, total);
+	return pointer;
 }
 
 void ym_thread_flush(void)
