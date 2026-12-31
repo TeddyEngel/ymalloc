@@ -47,6 +47,7 @@ find_package(Threads REQUIRED)
 set(YM_SOURCES
   src/slab_cache.c
   src/slab.c
+  src/size_class.c
   src/platform/os.c
   src/platform/lock.c
   src/platform/thread.c
@@ -71,6 +72,7 @@ add_executable(test_all
   tests/unit/test_all.c
   tests/unit/test_slab.c
   tests/unit/test_slab_cache.c
+  tests/unit/test_size_class.c
   tests/unit/test_os.c
   tests/unit/test_lock.c
   tests/unit/test_thread.c
