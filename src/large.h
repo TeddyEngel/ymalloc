@@ -8,7 +8,9 @@
 
 /* Limits of the process-wide cache of freed large regions (DESIGN 12.2). */
 #define YM_LARGE_CACHE_ENTRIES 16
-#define YM_LARGE_CACHE_BYTES_MAXIMUM (64 * 1024 * 1024)
+/* Cached regions stay resident until the decay releases them; returning their
+ * pages early with madvise is session 4. */
+#define YM_LARGE_CACHE_BYTES_MAXIMUM (1024 * 1024 * 1024)
 #define YM_LARGE_CACHE_DECAY_DEFAULT ((uint64_t)1000000000)
 
 /* Large objects (docs/DESIGN.md 12.2): sizes above YM_MEDIUM_SIZE_MAXIMUM

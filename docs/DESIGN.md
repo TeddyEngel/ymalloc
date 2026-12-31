@@ -378,7 +378,7 @@ Sizes above `YM_MEDIUM_SIZE_MAXIMUM` go to the large path. A large allocation is
 
 The user pointer is `region + page_size`, so `ym_segment_of(pointer)` is the region start and `ym_slab_of` gives `slabs[0]` (index 0, `head_offset` 0). The fast paths do not change.
 
-A process-wide large cache keeps up to 16 freed regions (at most 64 MiB in total) in a lock-protected array, searched first-fit by region size within 25 %. Regions older than 1 s (`ym_os_now()` monotonic clock) or beyond the limits are released at the next large free. Session 4 adds `madvise` for cached regions.
+A process-wide large cache keeps up to 16 freed regions (at most 1 GiB in total) in a lock-protected array, searched first-fit by region size within 25 %. Cached regions stay resident until the decay releases them; session 4 adds `madvise` to return their pages early. Regions older than 1 s (`ym_os_now()` monotonic clock) or beyond the limits are released at the next large free.
 
 ### 12.3 Strategy byte values
 

@@ -198,14 +198,24 @@ void test_LargeCache_BytesAboveLimit_ReleasesOldestFirst(void)
 {
 	ym_large_cache_flush();
 
-	// Arrange
-	const size_t thirty_mebibytes = 30 * 1024 * 1024;
-	void* a_pointer = ym_large_allocate(thirty_mebibytes);
-	void* b_pointer = ym_large_allocate(thirty_mebibytes);
-	void* c_pointer = ym_large_allocate(thirty_mebibytes);
+	// Arrange: three regions just over half the limit, so caching all three
+	// exceeds it and the oldest is evicted.
+	const size_t one_mebibyte = 1024 * 1024;
+	const size_t region_size = YM_LARGE_CACHE_BYTES_MAXIMUM / 2 - one_mebibyte;
+	void* a_pointer = ym_large_allocate(region_size);
+	void* b_pointer = ym_large_allocate(region_size);
+	void* c_pointer = ym_large_allocate(region_size);
 	TEST_ASSERT_NOT_NULL(a_pointer);
 	TEST_ASSERT_NOT_NULL(b_pointer);
 	TEST_ASSERT_NOT_NULL(c_pointer);
+	/* The OS reserves lazily; touch only the first and last byte of each
+	 * region so the assertions do not depend on committed memory. */
+	memset(a_pointer, 1, 1);
+	memset((char*)a_pointer + region_size - 1, 1, 1);
+	memset(b_pointer, 1, 1);
+	memset((char*)b_pointer + region_size - 1, 1, 1);
+	memset(c_pointer, 1, 1);
+	memset((char*)c_pointer + region_size - 1, 1, 1);
 
 	// Act
 	ym_large_free(ym_segment_of(a_pointer));
@@ -215,13 +225,33 @@ void test_LargeCache_BytesAboveLimit_ReleasesOldestFirst(void)
 	// Assert
 	TEST_ASSERT_TRUE(ym_large_cache_bytes() <= YM_LARGE_CACHE_BYTES_MAXIMUM);
 	TEST_ASSERT_EQUAL_UINT(2u, ym_large_cache_count());
-	void* reused_pointer = ym_large_allocate(thirty_mebibytes);
+	void* reused_pointer = ym_large_allocate(region_size);
 	TEST_ASSERT_NOT_NULL(reused_pointer);
 	TEST_ASSERT_TRUE(reused_pointer != a_pointer);
 
 	ym_large_free(ym_segment_of(reused_pointer));
 	ym_large_cache_flush();
 	ym_large_cache_set_decay_nanoseconds(YM_LARGE_CACHE_DECAY_DEFAULT);
+}
+
+void test_LargeCache_TwoHundredFiftySixMebibyteRegion_IsReused(void)
+{
+	ym_large_cache_flush();
+
+	// Arrange
+	const size_t two_hundred_fifty_six_mebibytes = 256 * 1024 * 1024;
+	void* pointer = ym_malloc(two_hundred_fifty_six_mebibytes);
+	TEST_ASSERT_NOT_NULL(pointer);
+
+	// Act
+	ym_free(pointer);
+	void* reused_pointer = ym_malloc(two_hundred_fifty_six_mebibytes);
+
+	// Assert
+	TEST_ASSERT_NOT_NULL(reused_pointer);
+	TEST_ASSERT_EQUAL_PTR(pointer, reused_pointer);
+	ym_free(reused_pointer);
+	ym_large_cache_flush();
 }
 
 void test_LargeCache_EntryOlderThanDecay_ReleasedOnNextFree(void)
@@ -285,6 +315,7 @@ void run_large_tests(void)
 	RUN_TEST(test_LargeAllocate_SlightlySmallerRequest_ReusesAndUpdatesRequestedSize);
 	RUN_TEST(test_LargeCache_SeventeenFrees_KeepsSixteen);
 	RUN_TEST(test_LargeCache_BytesAboveLimit_ReleasesOldestFirst);
+	RUN_TEST(test_LargeCache_TwoHundredFiftySixMebibyteRegion_IsReused);
 	RUN_TEST(test_LargeCache_EntryOlderThanDecay_ReleasedOnNextFree);
 	RUN_TEST(test_LargeAllocateAligned_Alignment_UsableSizeExcludesOffset);
 }
