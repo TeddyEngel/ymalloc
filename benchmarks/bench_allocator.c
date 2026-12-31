@@ -38,12 +38,9 @@ static void ym_bench_ymalloc_release(void* pointer)
 	ym_free(pointer);
 }
 
-/* Not implemented until session 2. */
 static void* ym_bench_ymalloc_reallocate(void* pointer, size_t size)
 {
-	(void)pointer;
-	(void)size;
-	return NULL;
+	return ym_realloc(pointer, size);
 }
 
 static const ym_bench_allocator_t ym_bench_ymalloc_allocator =

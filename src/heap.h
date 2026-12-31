@@ -30,6 +30,11 @@
 /* Blocks a strategy B thread takes from, or returns to, the shared pool in
  * one batch (section 12.5.3). */
 #define YM_POOL_BATCH 32
+/* Minimum number of objects a span holds (docs/DESIGN.md 12.1). Benchmarks
+ * showed the slab lifecycle (take, init, watch CAS, unwatch CAS, retire)
+ * firing every 8 objects made the 8192 B alloc 27 % slower than libmalloc;
+ * at 32 objects per span it reaches parity and 16384/32768 B improve too. */
+#define YM_SPAN_MINIMUM_OBJECTS 32
 
 /* Per-class geometry (docs/DESIGN.md section 4.3). Entries 0 to
  * YM_SIZE_CLASS_COUNT - 1 are the size classes, filled from the size-class
@@ -42,7 +47,7 @@ typedef struct ym_class_descriptor_s
 	uint32_t constructed_size;       /* size passed to constructor and destructor (caches), else object_size */
 	uint8_t strategy;                /* section 8 */
 	uint8_t in_use;                  /* cache classes: 1 while the cache exists */
-	uint8_t span_slabs;              /* slabs per span: 1 for small classes and caches, up to 32 for medium classes (12.1) */
+	uint8_t span_slabs;              /* slabs per span: 1 for classes up to 2048 B and caches, more for larger classes (12.1) */
 	ym_constructor_t constructor;    /* NULL for malloc classes */
 	ym_constructor_t destructor;     /* NULL for malloc classes */
 } ym_class_descriptor_t;

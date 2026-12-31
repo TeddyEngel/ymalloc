@@ -49,14 +49,31 @@ void test_HeapLibraryInitialize_MediumClasses_HaveSpanSlabs(void)
 		TEST_ASSERT_EQUAL_UINT(YM_STRATEGY_A, descriptor->strategy);
 	}
 
-	// Assert: small classes are spans of one slab
-	for (unsigned class_index = 0; class_index < YM_SMALL_CLASS_COUNT; class_index++)
-		TEST_ASSERT_EQUAL_UINT(1, ym_class_descriptors[class_index].span_slabs);
+	// Assert: classes up to 2048 bytes are spans of one slab
+	for (unsigned class_index = 0; class_index < YM_SIZE_CLASS_COUNT; class_index++)
+	{
+		uint32_t class_size = (uint32_t)ym_size_class_size(class_index);
+		if (class_size <= YM_SLAB_SIZE / YM_SPAN_MINIMUM_OBJECTS)
+			TEST_ASSERT_EQUAL_UINT(1, ym_class_descriptors[class_index].span_slabs);
+	}
 
-	// Assert: medium spans hold at least 8 objects, at most 32 slabs
-	TEST_ASSERT_EQUAL_UINT(2, ym_class_descriptors[ym_size_class_of(16384)].span_slabs);
-	TEST_ASSERT_EQUAL_UINT(8, ym_class_descriptors[ym_size_class_of(65536)].span_slabs);
+	// Assert: medium spans hold at least YM_SPAN_MINIMUM_OBJECTS objects, at most 32 slabs
+	TEST_ASSERT_EQUAL_UINT(2, ym_class_descriptors[ym_size_class_of(4096)].span_slabs);
+	TEST_ASSERT_EQUAL_UINT(4, ym_class_descriptors[ym_size_class_of(8192)].span_slabs);
+	TEST_ASSERT_EQUAL_UINT(8, ym_class_descriptors[ym_size_class_of(16384)].span_slabs);
+	TEST_ASSERT_EQUAL_UINT(32, ym_class_descriptors[ym_size_class_of(65536)].span_slabs);
 	TEST_ASSERT_EQUAL_UINT(32, ym_class_descriptors[ym_size_class_of(262144)].span_slabs);
+
+	// Assert: every span holds at least the minimum objects, unless the
+	// 32-slab cap binds first
+	for (unsigned class_index = 0; class_index < YM_SIZE_CLASS_COUNT; class_index++)
+	{
+		uint32_t class_size = (uint32_t)ym_size_class_size(class_index);
+		uint32_t span_objects = (uint32_t)(((uint64_t)ym_class_descriptors[class_index].span_slabs * YM_SLAB_SIZE) / class_size);
+		uint32_t capped_objects = (uint32_t)(((uint64_t)32 * YM_SLAB_SIZE) / class_size);
+		uint32_t minimum_objects = (YM_SPAN_MINIMUM_OBJECTS < capped_objects) ? YM_SPAN_MINIMUM_OBJECTS : capped_objects;
+		TEST_ASSERT_TRUE_MESSAGE(span_objects >= minimum_objects, "span holds the minimum objects");
+	}
 }
 
 void test_HeapNewSlab_MediumClass_ReturnsSpanHeadWithReservedObjects(void)
@@ -66,13 +83,13 @@ void test_HeapNewSlab_MediumClass_ReturnsSpanHeadWithReservedObjects(void)
 	ym_heap_t* heap = ym_heap_create();
 	TEST_ASSERT_NOT_NULL(heap);
 
-	// Act: the 16384-byte class is a span of two slabs
+	// Act: the 16384-byte class is a span of eight slabs
 	ym_slab_t* slab = ym_heap_new_slab(heap, ym_size_class_of(16384));
 	TEST_ASSERT_NOT_NULL(slab);
 
 	// Assert
-	TEST_ASSERT_EQUAL_UINT(2, slab->span_slabs);
-	TEST_ASSERT_EQUAL_UINT(8, slab->reserved); /* 2 * 64 KiB / 16 KiB */
+	TEST_ASSERT_EQUAL_UINT(8, slab->span_slabs);
+	TEST_ASSERT_EQUAL_UINT(32, slab->reserved); /* 8 * 64 KiB / 16 KiB */
 
 	ym_segment_t* segment = ym_segment_of_slab(slab);
 	/* A pointer into the second slab of the span maps back to the head. */
@@ -94,7 +111,7 @@ void test_HeapRetireSlab_MediumSpan_ReturnsEverySlabToSegment(void)
 	heap->segments = segment;
 	uint32_t free_slab_count_before = segment->free_slab_count;
 
-	// Act: the 65536-byte class takes a span of eight slabs
+	// Act: the 65536-byte class takes a span of thirty-two slabs
 	unsigned class_index = ym_size_class_of(65536);
 	ym_slab_t* slab = ym_heap_new_slab(heap, class_index);
 	TEST_ASSERT_NOT_NULL(slab);

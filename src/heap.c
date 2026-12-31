@@ -58,11 +58,11 @@ static size_t heap_memory_size(void)
 
 static pthread_once_t library_initialize_once = PTHREAD_ONCE_INIT;
 
-/* Slabs per span for a class (docs/DESIGN.md 12.1): at least 8 objects per
- * span, at most 32 slabs (2 MiB). */
+/* Slabs per span for a class (docs/DESIGN.md 12.1): at least
+ * YM_SPAN_MINIMUM_OBJECTS objects per span, at most 32 slabs (2 MiB). */
 static uint8_t class_span_slabs(uint32_t class_size)
 {
-	uint32_t slabs = (uint32_t)((8ull * class_size + YM_SLAB_SIZE - 1) / YM_SLAB_SIZE);
+	uint32_t slabs = (uint32_t)((YM_SPAN_MINIMUM_OBJECTS * (uint64_t)class_size + YM_SLAB_SIZE - 1) / YM_SLAB_SIZE);
 	if (slabs < 1)
 		return 1;
 	if (slabs > 32)

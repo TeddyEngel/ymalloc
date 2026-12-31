@@ -121,6 +121,11 @@ void ym_thread_flush(void)
 	if (heap != &ym_empty_heap)
 		ym_heap_flush_remote(heap);
 }
+/* A block that grows past the small classes is probably a growing buffer, so
+ * it moves to a large region with virtual headroom and later growth is in
+ * place; costs at least two pages per such block. */
+#define YM_REALLOC_HEADROOM_THRESHOLD YM_SMALL_SIZE_MAXIMUM
+
 void* ym_realloc(void* pointer, size_t size)
 {
 	if (pointer == NULL)
@@ -130,9 +135,25 @@ void* ym_realloc(void* pointer, size_t size)
 		ym_free(pointer);
 		return ym_malloc(0);
 	}
+	ym_segment_t* segment = ym_segment_of(pointer);
+	ym_slab_t* slab = ym_slab_of(segment, pointer);
+	if (slab->strategy == YM_KIND_LARGE)
+		return ym_large_reallocate(pointer, size);
 	size_t usable = ym_usable_size(pointer);
 	if (size <= usable && size >= usable / 2)
 		return pointer;
+	if (size > usable && size > YM_REALLOC_HEADROOM_THRESHOLD)
+	{
+		void* headroom_pointer = ym_large_allocate_with_headroom(size);
+		if (headroom_pointer == NULL)
+		{
+			errno = ENOMEM;
+			return NULL;
+		}
+		memcpy(headroom_pointer, pointer, (usable < size) ? usable : size);
+		ym_free(pointer);
+		return headroom_pointer;
+	}
 	void* new_pointer = ym_malloc(size);
 	if (new_pointer == NULL)
 	{

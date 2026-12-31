@@ -95,18 +95,29 @@ static void test_SlabPoolReturn_AllBlocks_TakeAgainReusesThem(void)
 	TEST_ASSERT_EQUAL_UINT32(32, seen);
 }
 
+/* Objects per span for the large class, derived from the descriptor: the
+ * 8192-byte class now spans several slabs, so the take counts below are
+ * computed rather than hardcoded. */
+static uint32_t large_class_objects_per_span(void)
+{
+	unsigned class_index = ym_size_class_of(LARGE_CLASS_SIZE);
+	return ym_class_descriptors[class_index].span_slabs * YM_SLAB_SIZE / LARGE_CLASS_SIZE;
+}
+
 static void test_SlabPoolTake_MoreThanOneSlab_MovesExhaustedSlabToFull(void)
 {
-	/* Arrange: 8192-byte objects, 8 per slab. */
+	/* Arrange: exhaust two spans and part of a third, so two slabs move to
+	 * the full list. */
 	unsigned class_index = ym_size_class_of(LARGE_CLASS_SIZE);
+	uint32_t take_count = 2 * large_class_objects_per_span() + 1;
 
 	/* Act */
 	ym_block_t* first = NULL;
 	ym_block_t* last = NULL;
-	uint32_t count = ym_slab_pool_take(&pool, class_index, 20, &first, &last);
+	uint32_t count = ym_slab_pool_take(&pool, class_index, take_count, &first, &last);
 
 	/* Assert */
-	TEST_ASSERT_EQUAL_UINT32(20, count);
+	TEST_ASSERT_EQUAL_UINT32(take_count, count);
 	TEST_ASSERT_EQUAL_UINT(3, ym_slab_pool_debug_slab_count(&pool, class_index));
 
 	ym_slab_pool_return(&pool, first, count);
@@ -116,10 +127,11 @@ static void test_SlabPoolReturn_EverythingFromThreeSlabs_RetiresAllButOne(void)
 {
 	/* Arrange */
 	unsigned class_index = ym_size_class_of(LARGE_CLASS_SIZE);
+	uint32_t take_count = 2 * large_class_objects_per_span() + 1;
 	ym_block_t* first = NULL;
 	ym_block_t* last = NULL;
-	uint32_t count = ym_slab_pool_take(&pool, class_index, 20, &first, &last);
-	TEST_ASSERT_EQUAL_UINT32(20, count);
+	uint32_t count = ym_slab_pool_take(&pool, class_index, take_count, &first, &last);
+	TEST_ASSERT_EQUAL_UINT32(take_count, count);
 	TEST_ASSERT_EQUAL_UINT(3, ym_slab_pool_debug_slab_count(&pool, class_index));
 
 	/* Act */

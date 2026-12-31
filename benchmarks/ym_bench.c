@@ -13,11 +13,13 @@
 #include "bench_allocator.h"
 #include "bench_limits.h"
 #include "bench_random.h"
+#include "bench_rows_single.h"
+#include "bench_rows_threads.h"
 #include "bench_statistics.h"
 #include "bench_timing.h"
 #include "ymalloc.h"
 
-/* Rows 1 to 3 of the benchmark matrix in PLAN.md section 7. Rows 4 to 12
+/* Rows 1 to 9 of the benchmark matrix in PLAN.md section 7. Rows 10 to 12
  * come with later sessions. */
 
 #define YM_BENCH_THREADS 1
@@ -553,6 +555,20 @@ int main(int argument_count, char** arguments)
 
 	free(random_sizes);
 	free(shuffled_indices);
+
+	/* Rows 4 to 9: the multi-threaded and single-threaded rows, each
+	 * checking the filter itself. */
+	ym_bench_threads_row_options_t threads_options =
+	{
+		options.filter, options.allocator_name, options.repetitions, options.operations
+	};
+	ym_bench_run_thread_scaling_rows(&threads_options);
+	ym_bench_run_producer_consumer_rows(&threads_options);
+	ym_bench_run_larson_rows(&threads_options);
+	ym_bench_run_cache_thrash_rows(&threads_options);
+	ym_bench_run_cache_scratch_rows(&threads_options);
+	ym_bench_run_realloc_growth_rows(&threads_options);
+	ym_bench_run_large_rows(&threads_options);
 
 	return 0;
 }

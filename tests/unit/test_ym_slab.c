@@ -119,7 +119,7 @@ void test_SlabCarve_SixtyFourByteObjects_CarvesOnePageWorth(void)
 	ym_segment_destroy(segment);
 }
 
-void test_SlabCarve_ObjectLargerThanPage_CarvesOne(void)
+void test_SlabCarve_ObjectLargerThanPage_CarvesMinimumBlocks(void)
 {
 	// Arrange
 	ym_segment_t* segment = NULL;
@@ -132,22 +132,35 @@ void test_SlabCarve_ObjectLargerThanPage_CarvesOne(void)
 	uint32_t carved = ym_slab_carve(slab, NULL, 0);
 
 	// Assert
-	/* The object is larger than the 16 KiB page, so page_size / object_size is
-	 * 0 and the per-page clamp yields exactly one block. */
-	TEST_ASSERT_EQUAL_UINT(1, carved);
-	TEST_ASSERT_EQUAL_UINT(1, slab->capacity);
+	/* The object is larger than a page, so blocks_per_page would be 0 and the
+	 * minimum applies; reserved clamps it to 2. */
+	TEST_ASSERT_EQUAL_UINT(2, carved);
+	TEST_ASSERT_EQUAL_UINT(2, slab->capacity);
 	TEST_ASSERT_NOT_NULL(slab->free);
-
-	/* The second block carves once the first is taken out again. */
-	TEST_ASSERT_NOT_NULL(ym_slab_pop(slab));
-	TEST_ASSERT_EQUAL_UINT(1, ym_slab_carve(slab, NULL, 0));
-	TEST_ASSERT_NOT_NULL(slab->free);
-
-	/* Carving requires an empty free list, so take the second block out
-	 * before carving again. */
-	TEST_ASSERT_NOT_NULL(ym_slab_pop(slab));
 	TEST_ASSERT_TRUE(ym_slab_is_fully_carved(slab));
-	TEST_ASSERT_EQUAL_UINT(0, ym_slab_carve(slab, NULL, 0));
+
+	ym_segment_destroy(segment);
+}
+
+void test_SlabCarve_HalfPageObjects_CarvesMinimumBlocks(void)
+{
+	// Arrange
+	ym_segment_t* segment = NULL;
+	ym_slab_t* slab = fixture_take_slab(&segment);
+	TEST_ASSERT_NOT_NULL(segment);
+	uint32_t object_size = (uint32_t)(ym_os_page_size() / 2);
+	ym_slab_initialize(slab, segment, dummy_heap, object_size, 0, 0, YM_STRATEGY_A);
+	uint32_t expected_carved = (YM_CARVE_MINIMUM_BLOCKS < slab->reserved) ? YM_CARVE_MINIMUM_BLOCKS : slab->reserved;
+
+	// Act
+	uint32_t carved = ym_slab_carve(slab, NULL, 0);
+
+	// Assert
+	/* page_size / object_size is 2, but the carve raises it to the minimum so
+	 * big classes do not take the slow path every couple of allocations. */
+	TEST_ASSERT_EQUAL_UINT(expected_carved, carved);
+	TEST_ASSERT_EQUAL_UINT(expected_carved, slab->capacity);
+	TEST_ASSERT_NOT_NULL(slab->free);
 
 	ym_segment_destroy(segment);
 }
@@ -872,7 +885,8 @@ void run_ym_slab_tests(void)
 	RUN_TEST(test_SlabInitialize_SixtyFourByteObjects_ReservesSlabSizeDividedBySize);
 	RUN_TEST(test_SlabInitialize_Owner_IsReadable);
 	RUN_TEST(test_SlabCarve_SixtyFourByteObjects_CarvesOnePageWorth);
-	RUN_TEST(test_SlabCarve_ObjectLargerThanPage_CarvesOne);
+	RUN_TEST(test_SlabCarve_ObjectLargerThanPage_CarvesMinimumBlocks);
+	RUN_TEST(test_SlabCarve_HalfPageObjects_CarvesMinimumBlocks);
 	RUN_TEST(test_SlabCarve_RepeatedUntilFull_CarvesExactlyReserved);
 	RUN_TEST(test_SlabPop_AfterCarve_ReturnsIncreasingAddressesInsideSlab);
 	RUN_TEST(test_SlabPop_Empty_ReturnsNull);

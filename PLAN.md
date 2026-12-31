@@ -1,6 +1,6 @@
 # ymalloc plan
 
-Status: AGREED (v3). Decisions are in section 10. Sessions 0 and 1 are done; session 2 is in progress. The implementation spec is `docs/DESIGN.md`.
+Status: AGREED (v3). Decisions are in section 10. Sessions 0 to 2 are done; session 3 is in progress. The implementation spec is `docs/DESIGN.md`.
 
 ## 1. Goal
 
@@ -278,3 +278,4 @@ This follows your three-session split with three changes: a session 0 so we meas
 | 2026-12-31 | s0 merged | 16 KiB page fix, sanitizer builds, `ym_bench` harness |
 | 2026-12-31 | s1 small-size malloc/free | First matrix rows 1 to 3 vs libmalloc: 54 of 56 rows at parity or better (1.5x to 4.9x on free and alloc/free cycles). Below parity: `alloc` 256 B (0.88x), 8192 B (0.56x), 128 B (0.91x, within the 3 % margin). Tuning items: skip the notified-list exchange when the list is empty, carve more blocks per refill for large classes, direct-table updates by precomputed range. Baseline in `benchmarks/baseline/s1-heap.csv`. |
 | 2026-12-31 | s1 merged | Slow-path tuning (direct-table ranges, skip empty notified exchange and empty remote flush, inline `ym_slab_pop`), cache fast paths without out-of-line calls, thread-slot key folded into the mode word so the fast path takes one relaxed load. In-cache `ym_cache` alloc plus free went from 1.60 to 1.31 ns. Exit run: 240 000 000 ops on 30 threads in 0.78 s, TSan stress suite clean. Cache criterion reworded in 8.1 after the large-live-set investigation. |
+| 2026-12-31 | s2 merged | Medium classes up to 256 KiB on multi-slab spans (at least 32 objects per span), large regions with a 1 GiB, 1 s region cache, calloc, realloc (blocks that grow past 8 KiB move to large regions with virtual headroom and grow in place), usable size, aligned allocation, strategies B (shared slab pool) and C (magazines and depot), benchmark rows 4 to 9. Matrix rows 1 to 9 vs libmalloc, 11 repetitions, host load around 10: 78 of 80 ymalloc rows at parity or faster. Speedup range per row: row 1 0.80x to 4.85x, row 2 1.06x to 2.61x, row 3 2.9x to 5.7x, row 4 thread scaling 2.6x to 8.7x, row 5 producer/consumer 1.1x to 1.4x, row 6 larson 6.0x to 9.5x, row 7 cache thrash and scratch 1.6x to 3.3x, row 8 realloc 4.2x to 4.7x, row 9 large 1.7x to 4.5x. Below parity: row 1 `alloc` 256 B (0.80x) and 128 B (0.84x). Both keep 25 MB live, where the intrusive free list misses on every block (the cost described in 8.1) and Apple's nano allocator is strongest (section 9); they are the first items for the session 3 tuning pass. Baseline in `benchmarks/baseline/s2.csv`. |

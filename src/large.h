@@ -8,7 +8,9 @@
 
 /* Limits of the process-wide cache of freed large regions (DESIGN 12.2). */
 #define YM_LARGE_CACHE_ENTRIES 16
-#define YM_LARGE_CACHE_BYTES_MAXIMUM (64 * 1024 * 1024)
+/* Cached regions stay resident until the decay releases them; returning their
+ * pages early with madvise is session 4. */
+#define YM_LARGE_CACHE_BYTES_MAXIMUM (1024 * 1024 * 1024)
 #define YM_LARGE_CACHE_DECAY_DEFAULT ((uint64_t)1000000000)
 
 /* Large objects (docs/DESIGN.md 12.2): sizes above YM_MEDIUM_SIZE_MAXIMUM
@@ -36,6 +38,24 @@ void* ym_large_allocate_zeroed(size_t size);
  * ym_large_usable_size and ym_free keep working. Returns NULL on overflow or
  * when the OS refuses memory. */
 void* ym_large_allocate_aligned(size_t size, size_t alignment);
+
+/* Like ym_large_allocate, but the region is reserved straight from the OS
+ * (never from the large cache) at max(2 * round_up(size + page_size,
+ * page_size), YM_SEGMENT_SIZE) bytes, so a realloc that grows the block has
+ * virtual headroom to grow into; unused virtual space costs no memory because
+ * the reservation is lazy. The user offset is page_size and
+ * large_requested_size is size. Returns NULL on overflow or when the OS
+ * refuses memory. */
+void* ym_large_allocate_with_headroom(size_t size);
+
+/* Grows or shrinks a large region pointed to by pointer: when
+ * round_up(size + large_user_offset, page_size) still fits the reserved
+ * region, large_requested_size is updated and pointer is returned (in
+ * place). Otherwise a new headroom region is reserved, min(usable, size)
+ * bytes are copied into it, the old region is freed into the large cache and
+ * the new pointer is returned. Returns NULL on overflow or when the OS
+ * refuses memory, leaving the old block intact and errno set to ENOMEM. */
+void* ym_large_reallocate(void* pointer, size_t size);
 
 /* Puts a large region returned by ym_large_allocate into the process-wide
  * cache, or releases it to the OS when the cache is full, expired, or the
