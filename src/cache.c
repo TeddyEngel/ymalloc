@@ -77,6 +77,7 @@ ym_cache_t* ym_cache_create(const char* name, size_t object_size, size_t align,
 		descriptor->constructed_size = (uint32_t)object_size;
 		descriptor->strategy = YM_STRATEGY_A;
 		descriptor->in_use = 1;
+		descriptor->span_slabs = 1; /* caches take single slabs */
 		descriptor->constructor = constructor;
 		descriptor->destructor = destructor;
 	}

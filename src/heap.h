@@ -26,10 +26,9 @@
 #define YM_REMOTE_BATCH_LIMIT 32
 
 /* Per-class geometry (docs/DESIGN.md section 4.3). Entries 0 to
- * YM_SMALL_CLASS_COUNT - 1 are filled from the size-class table by
- * ym_heap_library_initialize; YM_SMALL_CLASS_COUNT to YM_SIZE_CLASS_COUNT - 1
- * are the medium size classes, filled in a later task; YM_CACHE_CLASS_FIRST
- * and up are the cache entries, filled by ym_cache_create. */
+ * YM_SIZE_CLASS_COUNT - 1 are the size classes, filled from the size-class
+ * table by ym_heap_library_initialize; YM_CACHE_CLASS_FIRST and up are the
+ * cache entries, filled by ym_cache_create. */
 typedef struct ym_class_descriptor_s
 {
 	uint32_t object_size;            /* footprint in the slab, including link padding */
@@ -37,6 +36,7 @@ typedef struct ym_class_descriptor_s
 	uint32_t constructed_size;       /* size passed to constructor and destructor (caches), else object_size */
 	uint8_t strategy;                /* section 8 */
 	uint8_t in_use;                  /* cache classes: 1 while the cache exists */
+	uint8_t span_slabs;              /* slabs per span: 1 for small classes and caches, up to 32 for medium classes (12.1) */
 	ym_constructor_t constructor;    /* NULL for malloc classes */
 	ym_constructor_t destructor;     /* NULL for malloc classes */
 } ym_class_descriptor_t;
@@ -90,7 +90,7 @@ extern ym_slab_t ym_empty_slab;
  * pointer starts here. */
 extern ym_heap_t ym_empty_heap;
 
-/* Fills the small-class descriptors (0 to YM_SMALL_CLASS_COUNT - 1) and the
+/* Fills the size-class descriptors (0 to YM_SIZE_CLASS_COUNT - 1) and the
  * direct entries of ym_empty_heap. Idempotent: protected by pthread_once.
  * Safe to call from any thread, any number of times. */
 void ym_heap_library_initialize(void);
