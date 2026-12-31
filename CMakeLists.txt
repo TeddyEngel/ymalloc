@@ -48,6 +48,7 @@ set(YM_SOURCES
   src/cache.c
   src/size_class.c
   src/segment.c
+  src/large.c
   src/ym_slab.c
   src/heap.c
   src/ymalloc.c
@@ -80,6 +81,7 @@ add_executable(test_all
   tests/unit/test_ym_slab.c
   tests/unit/test_heap.c
   tests/unit/test_ymalloc.c
+  tests/unit/test_large.c
   tests/unit/test_os.c
   tests/unit/test_lock.c
   tests/unit/test_thread.c

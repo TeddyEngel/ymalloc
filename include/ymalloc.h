@@ -3,12 +3,11 @@
 
 #include <stddef.h>
 
-/* Public API. Sizes up to 262144 bytes are served; larger sizes return NULL
- * until the large-allocation path lands. */
+/* Public API. All sizes are served; small and medium sizes come from heap
+ * slabs, sizes above 262144 bytes from their own OS region. */
 
-/* Allocates size bytes. Sizes up to 262144 bytes are served; larger sizes
- * return NULL until the large-allocation path lands. NULL is never returned
- * for other failures unless the OS refuses memory. */
+/* Allocates size bytes. All sizes are served; NULL is returned only when the
+ * OS refuses memory or size + header would overflow. */
 void* ym_malloc(size_t size);
 
 /* Frees a pointer returned by ym_malloc. NULL is ignored. */

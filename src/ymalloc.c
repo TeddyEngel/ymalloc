@@ -3,6 +3,7 @@
 #include <assert.h>
 
 #include "heap.h"
+#include "large.h"
 #include "segment.h"
 #include "size_class.h"
 #include "ym_common.h"
@@ -14,7 +15,7 @@
 static YM_NOINLINE void* malloc_generic(ym_heap_t* heap, size_t size)
 {
 	if (size > YM_MEDIUM_SIZE_MAXIMUM)
-		return NULL;
+		return ym_large_allocate(size);
 	if (heap == &ym_empty_heap)
 	{
 		heap = ym_heap_bind();

@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 
+#include "large.h"
 #include "platform/lock.h"
 #include "platform/os.h"
 #include "platform/thread.h"
@@ -582,6 +583,11 @@ void ym_heap_free_remote(ym_heap_t* heap, ym_slab_t* slab, void* pointer)
 			heap_remote_batch_flush(heap, batch);
 		return;
 	}
+	case YM_KIND_LARGE:
+		/* Large regions have no heap (owner is NULL), so ym_free's owner
+		 * test fails and the call lands here; release the whole region. */
+		ym_large_free(ym_segment_of_slab(slab));
+		return;
 	default:
 		heap_strategy_unsupported();
 	}
