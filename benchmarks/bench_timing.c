@@ -7,10 +7,13 @@
 #include "bench_timing.h"
 
 #include <stdint.h>
+#include <stdio.h>
 #include <time.h>
+#include <unistd.h>
 #include <sys/resource.h>
 
 #ifdef __APPLE__
+#include <mach/mach.h>
 #include <pthread.h>
 #include <sys/qos.h>
 #endif
@@ -38,6 +41,41 @@ long ym_bench_peak_rss_kilobytes(void)
 #else
 	/* Linux reports ru_maxrss in kibibytes. */
 	return (long)usage.ru_maxrss;
+#endif
+}
+
+long ym_bench_current_rss_kilobytes(void)
+{
+#ifdef __APPLE__
+	mach_task_basic_info_data_t task_info_data;
+	mach_msg_type_number_t info_count = MACH_TASK_BASIC_INFO_COUNT;
+	kern_return_t result = task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
+		(task_info_t)&task_info_data, &info_count);
+	if (result != KERN_SUCCESS)
+		return -1;
+
+	return (long)(task_info_data.resident_size / 1024);
+#else
+	FILE* statm_file;
+	long total_pages;
+	long resident_pages;
+	long page_size;
+	int scanned;
+
+	statm_file = fopen("/proc/self/statm", "r");
+	if (statm_file == NULL)
+		return -1;
+
+	scanned = fscanf(statm_file, "%ld %ld", &total_pages, &resident_pages);
+	fclose(statm_file);
+	if (scanned != 2)
+		return -1;
+
+	page_size = sysconf(_SC_PAGESIZE);
+	if (page_size <= 0)
+		return -1;
+
+	return (long)(resident_pages * page_size / 1024);
 #endif
 }
 

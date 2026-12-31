@@ -169,3 +169,68 @@ add_executable(tls_bench
 target_include_directories(tls_bench PRIVATE src)
 target_link_libraries(tls_bench PRIVATE ymalloc_core ymalloc_bench)
 target_compile_options(tls_bench PRIVATE -O3)
+
+# ---------------------------------------------------------------------------
+# External benchmarks: the mimalloc-bench subset (PLAN.md section 7, row 10).
+#
+# The benchmark sources are GPL/LGPL licensed and are not committed; fetch
+# them with benchmarks/fetch_external.sh (pinned commit, into
+# benchmarks/external/, which is git-ignored). These targets only exist once
+# the sources have been fetched.
+#
+# External code is third-party: it is compiled without -Werror and without
+# -Wpedantic, with -w to silence its warnings, and with the -Wno- flags from
+# the upstream bench/CMakeLists.txt that downgrade the ISO C99 default errors
+# of old C code (implicit declarations, int conversions, incompatible pointer
+# types) so the build stays green.
+# ---------------------------------------------------------------------------
+if(EXISTS ${CMAKE_SOURCE_DIR}/benchmarks/external/mimalloc-bench/bench)
+  set(YM_EXTERNAL_BENCH_DIR ${CMAKE_SOURCE_DIR}/benchmarks/external/mimalloc-bench/bench)
+  set(YM_EXTERNAL_BENCH_OPTIONS
+    -w
+    -Wno-error
+    -Wno-implicit-function-declaration
+    -Wno-implicit-int
+    -Wno-int-conversion
+    -Wno-incompatible-pointer-types)
+
+  # ym_add_external_bench(name sources...): builds ${name}_system (the plain
+  # benchmark) and ${name}_ymalloc (the same sources with
+  # benchmarks/ym_rename.h force-included, linked against ymalloc_core).
+  # The directory of every source joins the include path because the
+  # benchmarks include their local headers with angle brackets.
+  function(ym_add_external_bench name)
+    set(source_files ${ARGN})
+    set(source_include_directories)
+    foreach(source_file ${source_files})
+      get_filename_component(source_directory "${source_file}" DIRECTORY)
+      list(APPEND source_include_directories "${source_directory}")
+      list(REMOVE_DUPLICATES source_include_directories)
+    endforeach()
+
+    add_executable(${name}_system ${source_files})
+    target_include_directories(${name}_system PRIVATE ${source_include_directories})
+    target_compile_options(${name}_system PRIVATE ${YM_EXTERNAL_BENCH_OPTIONS})
+    set_target_properties(${name}_system PROPERTIES
+      C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS ON)
+    target_link_libraries(${name}_system PRIVATE Threads::Threads m)
+
+    add_executable(${name}_ymalloc ${source_files})
+    target_include_directories(${name}_ymalloc PRIVATE ${source_include_directories})
+    target_compile_options(${name}_ymalloc PRIVATE
+      ${YM_EXTERNAL_BENCH_OPTIONS}
+      -include ${CMAKE_SOURCE_DIR}/benchmarks/ym_rename.h)
+    set_target_properties(${name}_ymalloc PROPERTIES
+      C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS ON)
+    target_link_libraries(${name}_ymalloc PRIVATE ymalloc_core Threads::Threads m)
+  endfunction()
+
+  ym_add_external_bench(xmalloc-test ${YM_EXTERNAL_BENCH_DIR}/xmalloc-test/xmalloc-test.c)
+  ym_add_external_bench(mstress ${YM_EXTERNAL_BENCH_DIR}/mstress/mstress.c)
+  ym_add_external_bench(rptest
+    ${YM_EXTERNAL_BENCH_DIR}/rptest/rptest.c
+    ${YM_EXTERNAL_BENCH_DIR}/rptest/thread.c
+    ${YM_EXTERNAL_BENCH_DIR}/rptest/timer.c)
+  ym_add_external_bench(glibc-simple ${YM_EXTERNAL_BENCH_DIR}/glibc-bench/bench-malloc-simple.c)
+  ym_add_external_bench(glibc-thread ${YM_EXTERNAL_BENCH_DIR}/glibc-bench/bench-malloc-thread.c)
+endif()

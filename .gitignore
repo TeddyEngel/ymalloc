@@ -1,5 +1,6 @@
 build/
 build-*/
 benchmarks/results/
+benchmarks/external/
 .DS_Store
-*.sublime-*
+*.sublime-*benchmarks/results/traces/

@@ -20,12 +20,13 @@ typedef struct ym_replay_options_s
 {
 	const char* allocator_name; /* "all", "system" or "ymalloc" */
 	size_t repetitions;
+	int steady_rss; /* 1: print steady_rss_kb= on stderr at the end */
 } ym_replay_options_t;
 
 static void ym_replay_print_usage(const char* program_name)
 {
 	fprintf(stderr, "usage: %s <trace> [--allocator=system|ymalloc|all] "
-		"[--repetitions=N]\n", program_name);
+		"[--repetitions=N] [--steady-rss]\n", program_name);
 }
 
 /* Copies the trace file name without its directory and extension. */
@@ -53,7 +54,7 @@ int main(int argument_count, char** arguments)
 		return 1;
 	}
 
-	ym_replay_options_t options = { "all", YM_REPLAY_DEFAULT_REPETITIONS };
+	ym_replay_options_t options = { "all", YM_REPLAY_DEFAULT_REPETITIONS, 0 };
 
 	for (int argument_index = 2; argument_index < argument_count; argument_index++)
 	{
@@ -62,6 +63,8 @@ int main(int argument_count, char** arguments)
 			options.allocator_name = argument + 12;
 		else if (strncmp(argument, "--repetitions=", 14) == 0)
 			options.repetitions = (size_t) strtoull(argument + 14, NULL, 10);
+		else if (strcmp(argument, "--steady-rss") == 0)
+			options.steady_rss = 1;
 		else
 		{
 			ym_replay_print_usage(arguments[0]);
@@ -187,6 +190,9 @@ int main(int argument_count, char** arguments)
 			options.repetitions, plan.count, summary.median, summary.percentile_95,
 			summary.minimum, events_per_second, peak_rss_kilobytes);
 	}
+
+	if (options.steady_rss)
+		fprintf(stderr, "steady_rss_kb=%ld\n", ym_bench_current_rss_kilobytes());
 
 	free(trace_name);
 	ym_replay_plan_destroy(&plan);

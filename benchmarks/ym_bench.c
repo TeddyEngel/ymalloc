@@ -51,6 +51,7 @@ typedef struct ym_bench_options_s
 	size_t repetitions;
 	size_t operations;
 	const char* filter; /* NULL when not given */
+	int steady_rss; /* 1: print steady_rss_kb= on stderr at the end */
 } ym_bench_options_t;
 
 typedef struct ym_bench_run_context_s
@@ -382,6 +383,8 @@ static void ym_bench_parse_arguments(int argument_count, char** arguments, ym_be
 			options->operations = (size_t)strtoul(argument + 13, NULL, 10);
 		else if (strncmp(argument, "--filter=", 9) == 0)
 			options->filter = argument + 9;
+		else if (strcmp(argument, "--steady-rss") == 0)
+			options->steady_rss = 1;
 		else
 		{
 			fprintf(stderr, "ym_bench: unknown argument: %s\n", argument);
@@ -400,7 +403,7 @@ int main(int argument_count, char** arguments)
 {
 	ym_bench_options_t options =
 	{
-		"all", 10, 100000, NULL
+		"all", 10, 100000, NULL, 0
 	};
 
 	ym_bench_parse_arguments(argument_count, arguments, &options);
@@ -569,6 +572,9 @@ int main(int argument_count, char** arguments)
 	ym_bench_run_cache_scratch_rows(&threads_options);
 	ym_bench_run_realloc_growth_rows(&threads_options);
 	ym_bench_run_large_rows(&threads_options);
+
+	if (options.steady_rss)
+		fprintf(stderr, "steady_rss_kb=%ld\n", ym_bench_current_rss_kilobytes());
 
 	return 0;
 }
