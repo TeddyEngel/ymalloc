@@ -124,18 +124,18 @@ void ym_heap_update_direct(ym_heap_t* heap, unsigned class_index)
 
 	if (class_index >= YM_SMALL_CLASS_COUNT)
 		return;
-	if (ym_size_class_size(class_index) > (size_t)YM_DIRECT_SIZE_MAXIMUM)
+
+	uint8_t first = ym_direct_first_index[class_index];
+	uint8_t last = ym_direct_last_index[class_index];
+	if (first > last)
 		return;
 
 	ym_slab_t* active = heap->queues[class_index].active;
 	if (active == NULL)
 		active = &ym_empty_slab;
 
-	for (unsigned index = 0; index < YM_DIRECT_COUNT; index++)
-	{
-		if ((unsigned)ym_direct_class[index] == class_index)
-			heap->direct[index] = active;
-	}
+	for (unsigned index = first; index <= last; index++)
+		heap->direct[index] = active;
 }
 
 /* Pushes slab at the front of *list and keeps next/previous consistent
