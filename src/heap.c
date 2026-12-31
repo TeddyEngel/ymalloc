@@ -470,19 +470,51 @@ static void heap_notify_owner(ym_slab_t* slab)
 	ym_slab_finish_notify(slab);
 }
 
-/* Remote free entry point (section 6.1): pushes the block onto the slab's
- * remote list and notifies the owner when the slab was watched. Any thread. */
+/* Flushes one remote batch entry (section 6.2): pushes the chain onto the
+ * slab's remote list, notifies the owner when the push reached a watched
+ * slab, and clears the entry. Any thread; entries belong to one heap. */
+static void heap_remote_batch_flush(ym_remote_batch_t* batch)
+{
+	if (batch->slab == NULL)
+		return;
+	if (ym_slab_remote_push(batch->slab, batch->first, batch->last, batch->count))
+		heap_notify_owner(batch->slab);
+	batch->slab = NULL;
+	batch->first = NULL;
+	batch->last = NULL;
+	batch->count = 0;
+}
+
+/* Remote free entry point (section 6.1): batches the block in the freeing
+ * thread's remote cache (section 6.2) and flushes the entry when it reaches
+ * the batch limit or belongs to another slab. Any thread. */
 void ym_heap_free_remote(ym_heap_t* heap, ym_slab_t* slab, void* pointer)
 {
-	(void)heap;
-
 	switch (slab->strategy)
 	{
 	case YM_STRATEGY_A:
 	{
-		ym_block_t* block = (ym_block_t*)pointer;
-		if (ym_slab_remote_push(slab, block, block, 1))
-			heap_notify_owner(slab);
+		ym_block_t* block = pointer;
+		if (heap == &ym_empty_heap)
+		{
+			ym_block_set_next(slab, block, NULL);
+			if (ym_slab_remote_push(slab, block, block, 1))
+				heap_notify_owner(slab);
+			return;
+		}
+		ym_remote_batch_t* batch = &heap->remote_cache.batches[((uintptr_t)slab >> 7) % YM_REMOTE_BATCH_COUNT];
+		if (batch->slab != slab)
+		{
+			heap_remote_batch_flush(batch);
+			batch->slab = slab;
+			batch->last = block;
+			batch->first = NULL;
+		}
+		ym_block_set_next(slab, block, batch->first);
+		batch->first = block;
+		batch->count++;
+		if (batch->count >= YM_REMOTE_BATCH_LIMIT)
+			heap_remote_batch_flush(batch);
 		return;
 	}
 	default:
@@ -490,10 +522,12 @@ void ym_heap_free_remote(ym_heap_t* heap, ym_slab_t* slab, void* pointer)
 	}
 }
 
-/* Flushes the heap's remote cache (section 6.2); the remote cache arrives
- * in the batching task. */
+/* Flushes every open remote batch of the heap (section 6.2). Runs on every
+ * malloc slow path, on thread exit and from ym_thread_flush(). */
 void ym_heap_flush_remote(ym_heap_t* heap)
 {
-	(void)heap;
-	/* remote cache arrives in the batching task (DESIGN 6.2) */
+	if (heap == &ym_empty_heap)
+		return;
+	for (unsigned index = 0; index < YM_REMOTE_BATCH_COUNT; index++)
+		heap_remote_batch_flush(&heap->remote_cache.batches[index]);
 }
