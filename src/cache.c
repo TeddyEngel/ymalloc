@@ -155,8 +155,8 @@ YM_HOT void ym_cache_free(ym_cache_t* cache, void* object)
 	ym_heap_free_remote(heap, slab, object);
 }
 
-/* Collects and retires every empty, non-BUSY slab of one class list, even
- * the last one (unlike the free slow path, which keeps it). */
+/* Collects and retires every empty slab of one class list that is safe to
+ * retire, even the last one (unlike the free slow path, which keeps it). */
 static void cache_reap_list(ym_heap_t* heap, ym_slab_t** list)
 {
 	ym_slab_t* slab = *list;
@@ -164,7 +164,7 @@ static void cache_reap_list(ym_heap_t* heap, ym_slab_t** list)
 	{
 		ym_slab_t* next_slab = slab->next;
 		ym_slab_collect(slab);
-		if (slab->used == 0 && ym_slab_notify_state(slab) != YM_NOTIFY_BUSY)
+		if (slab->used == 0 && ym_slab_can_retire(slab))
 			ym_heap_retire_slab(heap, slab);
 		slab = next_slab;
 	}

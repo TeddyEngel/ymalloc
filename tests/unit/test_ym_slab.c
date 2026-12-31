@@ -667,7 +667,7 @@ void test_TryWatch_PendingBlocks_ReturnsZero(void)
 	ym_segment_destroy(segment);
 }
 
-void test_RemotePush_WhileWatched_ReturnsOneAndStateBusy(void)
+void test_RemotePush_WhileWatched_ReturnsOneAndStateNotified(void)
 {
 	// Arrange
 	ym_segment_t* segment = NULL;
@@ -686,12 +686,12 @@ void test_RemotePush_WhileWatched_ReturnsOneAndStateBusy(void)
 
 	// Assert
 	TEST_ASSERT_EQUAL_INT(1, must_notify);
-	TEST_ASSERT_EQUAL_UINT(YM_NOTIFY_BUSY, ym_slab_notify_state(slab));
+	TEST_ASSERT_EQUAL_UINT(YM_NOTIFY_NOTIFIED, ym_slab_notify_state(slab));
 
 	ym_segment_destroy(segment);
 }
 
-void test_FinishNotify_AfterBusy_StateNoneAndBlocksKept(void)
+void test_ClearNotified_AfterNotified_StateNoneAndBlocksKept(void)
 {
 	// Arrange
 	ym_segment_t* segment = NULL;
@@ -705,15 +705,49 @@ void test_FinishNotify_AfterBusy_StateNoneAndBlocksKept(void)
 	fixture_carve_and_pop(slab, objects, 1);
 	ym_block_set_next(slab, (ym_block_t*)objects[0], NULL);
 	TEST_ASSERT_EQUAL_INT(1, ym_slab_remote_push(slab, (ym_block_t*)objects[0], (ym_block_t*)objects[0], 1));
-	TEST_ASSERT_EQUAL_UINT(YM_NOTIFY_BUSY, ym_slab_notify_state(slab));
+	TEST_ASSERT_EQUAL_UINT(YM_NOTIFY_NOTIFIED, ym_slab_notify_state(slab));
 
 	// Act
-	ym_slab_finish_notify(slab);
+	ym_slab_clear_notified(slab);
 
 	// Assert: the state is NONE again and the pushed block survived.
 	TEST_ASSERT_EQUAL_UINT(YM_NOTIFY_NONE, ym_slab_notify_state(slab));
 	TEST_ASSERT_EQUAL_UINT(1, ym_slab_collect_remote(slab));
 	TEST_ASSERT_EQUAL_PTR(objects[0], slab->local_free);
+
+	ym_segment_destroy(segment);
+}
+
+void test_RemotePushWhileWatched_StateStaysNotifiedUntilCleared(void)
+{
+	// Arrange
+	ym_segment_t* segment = NULL;
+	ym_slab_t* slab = fixture_take_slab(&segment);
+	TEST_ASSERT_NOT_NULL(segment);
+	ym_slab_initialize(slab, segment, dummy_heap, 16, 0, 0, YM_STRATEGY_A);
+	ym_slab_carve(slab, NULL, 0);
+	TEST_ASSERT_EQUAL_INT(1, ym_slab_try_watch(slab));
+
+	void* objects[2];
+	fixture_carve_and_pop(slab, objects, 1);
+	ym_block_set_next(slab, (ym_block_t*)objects[0], NULL);
+
+	// Act: a remote push while watched must leave the sticky NOTIFIED state.
+	TEST_ASSERT_EQUAL_INT(1, ym_slab_remote_push(slab, (ym_block_t*)objects[0], (ym_block_t*)objects[0], 1));
+	TEST_ASSERT_EQUAL_UINT(YM_NOTIFY_NOTIFIED, ym_slab_notify_state(slab));
+
+	// Act: collecting the blocks must not clear the state; the slab may not
+	// be re-watched while it is still linked in the owner's notified list.
+	TEST_ASSERT_EQUAL_UINT(1, ym_slab_collect_remote(slab));
+	TEST_ASSERT_EQUAL_UINT(YM_NOTIFY_NOTIFIED, ym_slab_notify_state(slab));
+	TEST_ASSERT_EQUAL_INT(0, ym_slab_try_watch(slab));
+
+	// Act: only the owner's drain clears the state.
+	ym_slab_clear_notified(slab);
+
+	// Assert
+	TEST_ASSERT_EQUAL_UINT(YM_NOTIFY_NONE, ym_slab_notify_state(slab));
+	TEST_ASSERT_EQUAL_INT(1, ym_slab_try_watch(slab));
 
 	ym_segment_destroy(segment);
 }
@@ -737,7 +771,7 @@ void test_Unwatch_WhenWatched_StateNone(void)
 	ym_segment_destroy(segment);
 }
 
-void test_Unwatch_WhenBusy_LeavesBusy(void)
+void test_Unwatch_WhenNotified_LeavesNotified(void)
 {
 	// Arrange
 	ym_segment_t* segment = NULL;
@@ -751,13 +785,13 @@ void test_Unwatch_WhenBusy_LeavesBusy(void)
 	fixture_carve_and_pop(slab, objects, 1);
 	ym_block_set_next(slab, (ym_block_t*)objects[0], NULL);
 	TEST_ASSERT_EQUAL_INT(1, ym_slab_remote_push(slab, (ym_block_t*)objects[0], (ym_block_t*)objects[0], 1));
-	TEST_ASSERT_EQUAL_UINT(YM_NOTIFY_BUSY, ym_slab_notify_state(slab));
+	TEST_ASSERT_EQUAL_UINT(YM_NOTIFY_NOTIFIED, ym_slab_notify_state(slab));
 
 	// Act
 	ym_slab_unwatch(slab);
 
 	// Assert
-	TEST_ASSERT_EQUAL_UINT(YM_NOTIFY_BUSY, ym_slab_notify_state(slab));
+	TEST_ASSERT_EQUAL_UINT(YM_NOTIFY_NOTIFIED, ym_slab_notify_state(slab));
 
 	ym_segment_destroy(segment);
 }
@@ -776,14 +810,14 @@ void test_CollectRemote_KeepsStateBits(void)
 	fixture_carve_and_pop(slab, objects, 1);
 	ym_block_set_next(slab, (ym_block_t*)objects[0], NULL);
 	TEST_ASSERT_EQUAL_INT(1, ym_slab_remote_push(slab, (ym_block_t*)objects[0], (ym_block_t*)objects[0], 1));
-	TEST_ASSERT_EQUAL_UINT(YM_NOTIFY_BUSY, ym_slab_notify_state(slab));
+	TEST_ASSERT_EQUAL_UINT(YM_NOTIFY_NOTIFIED, ym_slab_notify_state(slab));
 
 	// Act
 	uint32_t collected = ym_slab_collect_remote(slab);
 
-	// Assert: the collect takes the blocks but keeps the BUSY state.
+	// Assert: the collect takes the blocks but keeps the NOTIFIED state.
 	TEST_ASSERT_EQUAL_UINT(1, collected);
-	TEST_ASSERT_EQUAL_UINT(YM_NOTIFY_BUSY, ym_slab_notify_state(slab));
+	TEST_ASSERT_EQUAL_UINT(YM_NOTIFY_NOTIFIED, ym_slab_notify_state(slab));
 
 	ym_segment_destroy(segment);
 }
@@ -854,10 +888,11 @@ void run_ym_slab_tests(void)
 	RUN_TEST(test_RemotePush_StateNone_ReturnsZero);
 	RUN_TEST(test_TryWatch_EmptyRemote_ReturnsOneAndStateIsWatch);
 	RUN_TEST(test_TryWatch_PendingBlocks_ReturnsZero);
-	RUN_TEST(test_RemotePush_WhileWatched_ReturnsOneAndStateBusy);
-	RUN_TEST(test_FinishNotify_AfterBusy_StateNoneAndBlocksKept);
+	RUN_TEST(test_RemotePush_WhileWatched_ReturnsOneAndStateNotified);
+	RUN_TEST(test_ClearNotified_AfterNotified_StateNoneAndBlocksKept);
+	RUN_TEST(test_RemotePushWhileWatched_StateStaysNotifiedUntilCleared);
 	RUN_TEST(test_Unwatch_WhenWatched_StateNone);
-	RUN_TEST(test_Unwatch_WhenBusy_LeavesBusy);
+	RUN_TEST(test_Unwatch_WhenNotified_LeavesNotified);
 	RUN_TEST(test_CollectRemote_KeepsStateBits);
 	RUN_TEST(test_Collect_RemoteAndLocal_FreeListHasAll);
 }

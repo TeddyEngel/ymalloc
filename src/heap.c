@@ -246,6 +246,7 @@ void ym_heap_retire_slab(ym_heap_t* heap, ym_slab_t* slab)
 {
 	assert(heap != NULL);
 	assert(slab != NULL);
+	assert(ym_slab_can_retire(slab));
 	/* relaxed: debug-only check, the owner was published with a release
 	 * store when the slab was initialised */
 	assert(ym_atomic_load_relaxed(&slab->owner) == heap);
@@ -266,6 +267,7 @@ void ym_heap_retire_slab(ym_heap_t* heap, ym_slab_t* slab)
 		}
 	}
 
+	ym_atomic_store_relaxed(&slab->remote_free, 0); /* relaxed: used == 0, no pusher exists */
 	ym_segment_return_slab(slab);
 }
 /* Library start-up (section 7): fills the descriptors and creates the TLS
@@ -316,7 +318,7 @@ static void heap_exit_walk_list(ym_heap_t* heap, ym_slab_t** list)
 	{
 		ym_slab_t* next = slab->next;
 		ym_slab_collect(slab);
-		if (slab->used == 0 && ym_slab_notify_state(slab) != YM_NOTIFY_BUSY)
+		if (slab->used == 0 && ym_slab_can_retire(slab))
 			ym_heap_retire_slab(heap, slab);
 		slab = next;
 	}
@@ -355,7 +357,8 @@ void ym_heap_drain_notified(ym_heap_t* heap)
 	ym_slab_t* slab = ym_atomic_exchange_acquire(&heap->notified_slabs, NULL);
 	while (slab != NULL)
 	{
-		ym_slab_t* next = slab->notify_next;
+		ym_slab_t* next = slab->notify_next; /* read before the clear: the release CAS must not sink this plain read */
+		ym_slab_clear_notified(slab);
 		if (slab->in_full)
 		{
 			ym_heap_queue_remove(heap, &heap->queues[slab->class_index].full, slab, slab->class_index);
@@ -413,7 +416,8 @@ void* ym_heap_allocate_slow(ym_heap_t* heap, unsigned class_index)
 }
 
 /* Owner free slow path (section 5.4): unwatch full slabs that got a local
- * free back, and retire slabs that are empty and not BUSY. Owner thread only. */
+ * free back, and retire slabs that are empty and safe to retire. Owner
+ * thread only. */
 void ym_heap_free_local_slow(ym_heap_t* heap, ym_slab_t* slab)
 {
 	assert(heap != NULL);
@@ -433,7 +437,7 @@ void ym_heap_free_local_slow(ym_heap_t* heap, ym_slab_t* slab)
 	ym_class_queue_t* queue = &heap->queues[slab->class_index];
 	if (queue->active == slab && slab->next == NULL)
 		return;
-	if (ym_slab_notify_state(slab) == YM_NOTIFY_BUSY)
+	if (!ym_slab_can_retire(slab))
 		return;
 
 	ym_heap_retire_slab(heap, slab);
@@ -448,8 +452,8 @@ static YM_COLD YM_NOINLINE void heap_strategy_unsupported(void)
 }
 
 /* Tells the owning heap about a remote free into a watched slab
- * (section 6.3): pushes the slab onto heap->notified_slabs, then CASes the
- * state from BUSY back to NONE. Any thread. */
+ * (section 6.3): pushes the slab onto heap->notified_slabs. The state stays
+ * the sticky NOTIFIED until the owner's drain clears it. Any thread. */
 static void heap_notify_owner(ym_slab_t* slab)
 {
 	/* acquire: pairs with the release store in ym_slab_initialize */
@@ -468,7 +472,6 @@ static void heap_notify_owner(ym_slab_t* slab)
 	}
 	/* ABA cannot happen because a slab is pushed at most once per watch cycle
 	 * and the owner drains before it can watch again (DESIGN 6.3). */
-	ym_slab_finish_notify(slab);
 }
 
 /* Flushes one remote batch entry (section 6.2): pushes the chain onto the

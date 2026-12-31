@@ -150,9 +150,9 @@ int ym_slab_refill(ym_slab_t* slab, ym_constructor_t constructor, size_t constru
 /* Pushes the chain first..last onto slab->remote_free with one CAS loop
  * (docs/DESIGN.md 6.1). The chain is already linked through link_offset;
  * last's link is overwritten with the old head on every iteration. When the
- * state was WATCH the CAS stores BUSY and the function returns 1, telling
- * the caller to notify the owner (6.3); the state stays BUSY until the
- * caller finishes with ym_slab_finish_notify.
+ * state was WATCH the CAS stores the sticky NOTIFIED state and the function
+ * returns 1, telling the caller to notify the owner (6.3); the state stays
+ * NOTIFIED until the owner's drain clears it with ym_slab_clear_notified.
  *
  * ABA cannot happen: producers only ever push and never pop, and the single
  * consumer (the owner) takes the whole list with one CAS instead of popping
@@ -174,7 +174,7 @@ int ym_slab_remote_push(ym_slab_t* slab, ym_block_t* first, ym_block_t* last, ui
 		uintptr_t state = old_value & YM_NOTIFY_MASK;
 		ym_block_t* old_head = (ym_block_t*)(old_value & ~YM_NOTIFY_MASK);
 		ym_block_set_next(slab, last, old_head);
-		uintptr_t new_state = (state == YM_NOTIFY_WATCH) ? YM_NOTIFY_BUSY : state;
+		uintptr_t new_state = (state == YM_NOTIFY_WATCH) ? YM_NOTIFY_NOTIFIED : state;
 		uintptr_t new_value = (uintptr_t)first | new_state;
 		/* acq_rel: the release side publishes the block links to the owner's
 		 * acq_rel CAS in ym_slab_collect_remote (6.4); the acquire side reads
@@ -186,30 +186,28 @@ int ym_slab_remote_push(ym_slab_t* slab, ym_block_t* first, ym_block_t* last, ui
 	}
 }
 
-/* Finishes a notification (docs/DESIGN.md 6.3 step 3): CAS loop changing the
- * state bits from BUSY to NONE while keeping the pointer bits, so blocks
- * pushed during the notification stay visible to the owner's collect.
+/* Clears the sticky NOTIFIED state once the owner's drain has unlinked the
+ * slab from heap->notified_slabs: CAS loop from a relaxed load, keeping the
+ * pointer bits so blocks pushed during the notification stay visible to the
+ * owner's collect. Owner only.
  *
- * ABA cannot happen: only the single winner of the WATCH to BUSY CAS in
- * ym_slab_remote_push reaches BUSY for a given watch cycle, and BUSY is only
- * ever left by this function, so the state bits cleared here always belong
- * to this pusher's cycle. Pointer bits may change underneath (other
- * producers keep pushing); the CAS simply reloads and keeps the new ones. */
-void ym_slab_finish_notify(ym_slab_t* slab)
+ * ABA cannot happen: only the single owner thread drains a slab's notified
+ * list entry and only the drain calls this, so the state bits cleared here
+ * always belong to the cycle the owner is finishing. Pointer bits may change
+ * underneath (other producers keep pushing); the CAS simply reloads and keeps
+ * the new ones. */
+void ym_slab_clear_notified(ym_slab_t* slab)
 {
 	assert(slab != NULL);
 
-	uintptr_t old_value = ym_atomic_load_relaxed(&slab->remote_free);
+	uintptr_t value = ym_atomic_load_relaxed(&slab->remote_free);
 	for (;;)
 	{
-		uintptr_t state = old_value & YM_NOTIFY_MASK;
-		if (state != YM_NOTIFY_BUSY)
-			return; /* already finished, or never started: nothing to do */
-
-		uintptr_t new_value = (old_value & ~YM_NOTIFY_MASK) | YM_NOTIFY_NONE;
-		/* release: pairs with the acquire CAS in ym_slab_try_watch and the
-		 * acquire loads in the owner's collect (6.3, 6.4) */
-		if (ym_atomic_cas_weak_release(&slab->remote_free, &old_value, new_value))
+		assert((value & YM_NOTIFY_MASK) == YM_NOTIFY_NOTIFIED);
+		uintptr_t desired = value & ~YM_NOTIFY_MASK; /* pointer bits kept, state NONE */
+		/* release: keeps the drain's earlier plain read of notify_next from
+		 * sinking past the clear. Owner only. */
+		if (ym_atomic_cas_weak_release(&slab->remote_free, &value, desired))
 			return;
 	}
 }
@@ -271,7 +269,7 @@ int ym_slab_collect(ym_slab_t* slab)
 
 /* Moves the slab to its full list (docs/DESIGN.md 6.3): CAS remote_free from
  * exactly YM_NOTIFY_NONE (no pointer, state NONE) to YM_NOTIFY_WATCH.
- * Failing means blocks arrived or the state is BUSY; the caller must then
+ * Failing means blocks arrived or the state is NOTIFIED; the caller must then
  * collect instead of moving the slab. Owner thread only. */
 int ym_slab_try_watch(ym_slab_t* slab)
 {
@@ -279,15 +277,15 @@ int ym_slab_try_watch(ym_slab_t* slab)
 
 	uintptr_t expected = YM_NOTIFY_NONE;
 	uintptr_t desired = YM_NOTIFY_WATCH;
-	/* acq_rel: pairs with the release CAS in ym_slab_finish_notify, so a
-	 * notification finishing right now is fully visible */
+	/* acq_rel: pairs with the release CAS in ym_slab_clear_notified, so a
+	 * notification being cleared right now is fully visible */
 	return ym_atomic_cas_strong_acq_rel(&slab->remote_free, &expected, desired) ? 1 : 0;
 }
 
 /* Clears the WATCH state when the owner takes the slab off its full list
- * (docs/DESIGN.md 6.3), keeping the pointer bits. BUSY means a pusher is
- * notifying and will finish on its own; NONE needs no change. Owner thread
- * only.
+ * (docs/DESIGN.md 6.3), keeping the pointer bits. NOTIFIED means the slab is
+ * linked in the owner's notified list and only the drain clears it; NONE
+ * needs no change. Owner thread only.
  *
  * ABA cannot happen: only this owner thread moves the state to WATCH and
  * back to NONE, and both happen on the same thread, so no other thread can
@@ -317,6 +315,6 @@ uintptr_t ym_slab_notify_state(const ym_slab_t* slab)
 	assert(slab != NULL);
 
 	/* acquire: pairs with the release CASes in ym_slab_remote_push and
-	 * ym_slab_finish_notify */
+	 * ym_slab_clear_notified */
 	return ym_atomic_load_acquire(&slab->remote_free) & YM_NOTIFY_MASK;
 }

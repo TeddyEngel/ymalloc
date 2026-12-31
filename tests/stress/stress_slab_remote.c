@@ -21,7 +21,8 @@
  * of 16-byte objects, eight producer threads push disjoint block ranges in
  * random-sized chains while the main thread acts as the owner: it collects,
  * pops, marks every block in a bitmap (a block seen twice is a failure), and
- * exercises try_watch / finish_notify. Each round re-initialises a fresh
+ * exercises try_watch plus the drain role (ym_slab_clear_notified whenever
+ * it observes the NOTIFIED state). Each round re-initialises a fresh
  * slab through ym_segment_return_slab and ym_segment_take_slab. */
 
 #define STRESS_OBJECT_SIZE 16
@@ -56,9 +57,9 @@ static uint64_t stress_next_random(uint64_t* state)
 
 /* Pushes the producer's disjoint block range in random-sized chains of 1 to
  * STRESS_MAX_CHAIN_SIZE blocks. A push that returns 1 counts as a completed
- * notification and is finished with ym_slab_finish_notify, exactly as the
- * real notify_owner path would do after linking the slab into the owner's
- * notified list. */
+ * notification; the state stays the sticky NOTIFIED until the owner's drain
+ * role clears it, exactly as the real notify_owner path leaves it for the
+ * owner's drain after linking the slab into the notified list. */
 static void* stress_producer_main(void* argument)
 {
 	stress_producer_t* producer = (stress_producer_t*)argument;
@@ -84,10 +85,7 @@ static void* stress_producer_main(void* argument)
 		ym_block_set_next(producer->slab, last, NULL);
 
 		if (ym_slab_remote_push(producer->slab, first, last, chain_size) != 0)
-		{
 			ym_atomic_fetch_add_acq_rel(&stress_notification_count, 1);
-			ym_slab_finish_notify(producer->slab);
-		}
 
 		index += chain_size;
 	}
@@ -167,6 +165,11 @@ static int stress_run_round(ym_segment_t* segment, void** blocks, uint32_t round
 		uint32_t popped_count = 0;
 		ym_slab_collect(slab);
 
+		/* Drain role: the sticky NOTIFIED state is only ever cleared by the
+		 * owner, after it has collected. */
+		if (ym_slab_notify_state(slab) == YM_NOTIFY_NOTIFIED)
+			ym_slab_clear_notified(slab);
+
 		void* object;
 		while ((object = ym_slab_pop(slab)) != NULL)
 		{
@@ -193,7 +196,7 @@ static int stress_run_round(ym_segment_t* segment, void** blocks, uint32_t round
 			{
 				successful_watch_count++;
 				uintptr_t state = ym_slab_notify_state(slab);
-				if (state == YM_NOTIFY_BUSY || state == YM_NOTIFY_NONE)
+				if (state == YM_NOTIFY_NOTIFIED || state == YM_NOTIFY_NONE)
 					completed_watch_count++;
 			}
 		}
@@ -245,7 +248,7 @@ static int stress_run_round(ym_segment_t* segment, void** blocks, uint32_t round
 		round_failed = 1;
 	}
 
-	/* A watch observed in BUSY or NONE state definitely saw a pusher, and
+	/* A watch observed in NOTIFIED or NONE state definitely saw a pusher, and
 	 * every pusher that saw a WATCH produces exactly one notification, so
 	 * the completed watches can never exceed the notification count. */
 	if (!round_failed && round_notifications < completed_watch_count)
@@ -255,12 +258,27 @@ static int stress_run_round(ym_segment_t* segment, void** blocks, uint32_t round
 		round_failed = 1;
 	}
 
-	/* After the join every finish_notify has run, so the state can only be
-	 * NONE or WATCH, never BUSY. */
-	if (!round_failed && ym_slab_notify_state(slab) == YM_NOTIFY_BUSY)
+	/* After the join the state can only be NONE, WATCH or NOTIFIED: a pusher
+	 * may have landed after the owner's last drain. A NOTIFIED state must
+	 * clear to NONE. */
+	if (!round_failed)
 	{
-		fprintf(stderr, "stress_slab_remote: round %u: state stuck in BUSY after producers joined\n", round_index);
-		round_failed = 1;
+		uintptr_t final_state = ym_slab_notify_state(slab);
+		if (final_state == YM_NOTIFY_NOTIFIED)
+		{
+			ym_slab_clear_notified(slab);
+			if (ym_slab_notify_state(slab) != YM_NOTIFY_NONE)
+			{
+				fprintf(stderr, "stress_slab_remote: round %u: state not NONE after clearing NOTIFIED\n", round_index);
+				round_failed = 1;
+			}
+		}
+		else if (final_state != YM_NOTIFY_NONE && final_state != YM_NOTIFY_WATCH)
+		{
+			fprintf(stderr, "stress_slab_remote: round %u: unexpected state %lu after producers joined\n",
+				round_index, (unsigned long)final_state);
+			round_failed = 1;
+		}
 	}
 
 	if (!round_failed && (ym_atomic_load_relaxed(&slab->remote_free) & ~YM_NOTIFY_MASK) != 0)

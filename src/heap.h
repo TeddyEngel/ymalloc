@@ -125,7 +125,7 @@ void ym_heap_queue_remove(ym_heap_t* heap, ym_slab_t** list, ym_slab_t* slab, un
 ym_slab_t* ym_heap_new_slab(ym_heap_t* heap, unsigned class_index);
 
 /* Retire mechanics (section 6.5); the caller checks the conditions (used
- * == 0, state not BUSY, not the only active slab). Removes the slab from
+ * == 0, ym_slab_can_retire, not the only active slab). Removes the slab from
  * its class list (full when in_full, else active), clears in_full, runs
  * the class destructor on every carved block when the descriptor has one
  * (block i at start + i * object_size, called with constructed_size), then
