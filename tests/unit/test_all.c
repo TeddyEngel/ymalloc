@@ -14,6 +14,7 @@ void run_lock_tests(void);
 void run_thread_tests(void);
 void run_trace_tests(void);
 void run_trace_file_tests(void);
+void run_trace_generate_tests(void);
 void run_bench_statistics_tests(void);
 void run_bench_random_tests(void);
 void run_bench_allocator_tests(void);
@@ -48,6 +49,7 @@ int main(void)
 	run_thread_tests();
 	run_trace_tests();
 	run_trace_file_tests();
+	run_trace_generate_tests();
 	run_bench_statistics_tests();
 	run_bench_random_tests();
 	run_bench_allocator_tests();
