@@ -4,6 +4,8 @@
 #include "ym_common.h"
 
 #include <stdint.h>
+#include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 void test_PageSize_Always_IsPowerOfTwoAndAtLeast4096(void)
@@ -138,6 +140,90 @@ void test_Release_AfterReserve_AddressCanBeReservedAgain(void)
 	ym_os_release(second_address, page_size);
 }
 
+void test_OsDecommit_ThenRecommit_MemoryIsWritable(void)
+{
+	// Arrange
+	const size_t page_size = ym_os_page_size();
+	const size_t page_count = 8;
+	void* address = ym_os_reserve_aligned(page_count * page_size, page_size);
+	TEST_ASSERT_NOT_NULL(address);
+	memset(address, 0xAB, page_count * page_size);
+
+	void* middle_address = (unsigned char*)address + 2 * page_size;
+	const size_t middle_size = 4 * page_size;
+
+	// Act
+	ym_os_decommit(middle_address, middle_size);
+	ym_os_recommit(middle_address, middle_size);
+
+	// Assert: every byte of the decommitted-then-recommitted pages is writable
+	for (size_t offset = 0; offset < middle_size; offset++)
+		((unsigned char*)middle_address)[offset] = 0xCD;
+	for (size_t offset = 0; offset < middle_size; offset++)
+		TEST_ASSERT_EQUAL_UINT(0xCD, ((unsigned char*)middle_address)[offset]);
+
+	// Pages outside the range are untouched
+	TEST_ASSERT_EQUAL_UINT(0xAB, ((unsigned char*)address)[0]);
+	TEST_ASSERT_EQUAL_UINT(0xAB, ((unsigned char*)address)[page_count * page_size - 1]);
+
+	ym_os_release(address, page_count * page_size);
+}
+
+static int count_resident_pages(void* address, size_t size)
+{
+	const size_t page_size = ym_os_page_size();
+	const size_t page_count = size / page_size;
+	int resident_count = 0;
+
+#ifdef __APPLE__
+	/* macOS mincore writes one char per page, bit 0 set when resident */
+	char vector[page_count];
+	if (mincore(address, size, vector) != 0)
+		return -1;
+	for (size_t page_index = 0; page_index < page_count; page_index++)
+	{
+		if (vector[page_index] & 1)
+			resident_count++;
+	}
+#else
+	/* Linux mincore packs eight residency bits into each char */
+	char vector[(page_count + 7) / 8];
+	if (mincore(address, size, vector) != 0)
+		return -1;
+	for (size_t page_index = 0; page_index < page_count; page_index++)
+	{
+		char bit = (char)(1u << (page_index % 8));
+		if (vector[page_index / 8] & bit)
+			resident_count++;
+	}
+#endif
+
+	return resident_count;
+}
+
+void test_OsDecommit_TouchedPages_ResidentSizeDrops(void)
+{
+	// Arrange
+	const size_t page_size = ym_os_page_size();
+	const size_t page_count = 256;
+	void* address = ym_os_reserve_aligned(page_count * page_size, page_size);
+	TEST_ASSERT_NOT_NULL(address);
+	memset(address, 0xAB, page_count * page_size);
+
+	int resident_before = count_resident_pages(address, page_count * page_size);
+	TEST_ASSERT_EQUAL_INT((int)page_count, resident_before);
+
+	// Act: decommit the whole range and do not touch it again
+	ym_os_decommit(address, page_count * page_size);
+
+	// Assert: at least half the pages stop being resident
+	int resident_after = count_resident_pages(address, page_count * page_size);
+	TEST_ASSERT_TRUE(resident_after >= 0);
+	TEST_ASSERT_TRUE(resident_after * 2 < resident_before);
+
+	ym_os_release(address, page_count * page_size);
+}
+
 void test_OsNowNanoseconds_TwoCalls_IsMonotonic(void)
 {
 	// Act
@@ -159,4 +245,6 @@ void run_os_tests(void)
 	RUN_TEST(test_ReserveAligned_AlignmentNotPowerOfTwo_ReturnsNull);
 	RUN_TEST(test_ReserveAligned_SmallAlignment_ReturnsPageAligned);
 	RUN_TEST(test_Release_AfterReserve_AddressCanBeReservedAgain);
+	RUN_TEST(test_OsDecommit_ThenRecommit_MemoryIsWritable);
+	RUN_TEST(test_OsDecommit_TouchedPages_ResidentSizeDrops);
 }
