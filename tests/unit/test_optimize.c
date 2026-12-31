@@ -96,15 +96,15 @@ void test_OptimizeClasses_SmallHistogram_MatchesBruteForce(void)
 		uint64_t counts[8];
 
 		/* Eight distinct sizes in 16..1024 step 16, ascending. */
-		uint32_t picked = 0;
+		uint64_t picked = 0;
 		for (int size_index = 0; size_index < 8; size_index++)
 		{
 			uint32_t grid_index;
 			do
 			{
 				grid_index = (uint32_t) (rand() % 64);
-			} while (picked & (1u << grid_index));
-			picked |= 1u << grid_index;
+			} while (picked & ((uint64_t)1 << grid_index));
+			picked |= (uint64_t)1 << grid_index;
 			sizes[size_index] = 16 * (uint64_t) (grid_index + 1);
 			counts[size_index] = 1 + (uint64_t) (rand() % 100);
 		}
