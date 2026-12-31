@@ -207,7 +207,7 @@ Session 1 only handles pointers from ymalloc. Foreign pointers are session 4.
 `ym_free_local_slow(heap, slab)` runs after the block is already on `local_free` and `used` was decremented:
 
 1. If `in_full`: remove the slab from the full list, clear `in_full`, `ym_slab_unwatch(slab)`, and push it on the front of the active list (direct table update).
-2. If `used == 0`, the slab is not the only slab on its active list, and `ym_slab_notify_state(slab) != YM_NOTIFY_BUSY`: retire it (6.5).
+2. If `used == 0`, the slab is not the only slab on its active list, and `ym_slab_can_retire(slab)`: retire it (6.5).
 
 ## 6. Cross-thread frees
 
@@ -222,7 +222,7 @@ for (;;)
 	uintptr_t state = old_value & YM_NOTIFY_MASK;
 	ym_block_t* old_head = (ym_block_t*)(old_value & ~YM_NOTIFY_MASK);
 	link(last, old_head);
-	uintptr_t new_state = (state == YM_NOTIFY_WATCH) ? YM_NOTIFY_BUSY : state;
+	uintptr_t new_state = (state == YM_NOTIFY_WATCH) ? YM_NOTIFY_NOTIFIED : state;
 	uintptr_t new_value = (uintptr_t)first | new_state;
 	/* acq_rel: release publishes the block links to the owner's collect; acquire makes the
 	   owner's earlier read of notify_next (previous watch cycle) happen before this pusher
@@ -273,18 +273,19 @@ A slab on the owner's full list is not visited by malloc, so a remote free must 
 |---|---|---|
 | 0 | `YM_NOTIFY_NONE` | owner will see remote frees during normal collection |
 | 1 | `YM_NOTIFY_WATCH` | slab is on the full list; the next pusher must notify |
-| 2 | `YM_NOTIFY_BUSY` | a pusher is notifying right now |
+| 2 | `YM_NOTIFY_NOTIFIED` | a notifier is in flight, or the slab is linked in `heap->notified_slabs`; only the owner's drain clears it |
 
-- Owner moving a slab to its full list: CAS `remote_free` from exactly `(0 | NONE)` to `(0 | WATCH)`. If the CAS fails (blocks arrived, or BUSY), do not move it; collect instead.
-- Pusher seeing WATCH: its CAS stores BUSY (6.1). Then `notify_owner`:
-  1. `heap = atomic_load(&slab->owner, acquire)`.
-  2. `slab->notify_next = head`, then CAS-push the slab onto `heap->notified_slabs` (acq_rel on success so every earlier pusher's `notify_next` write is ordered before the owner's drain, relaxed on failure; loop re-reads head and rewrites `notify_next`).
-  3. CAS `remote_free` state from BUSY to NONE, keeping the pointer bits (release).
-- Owner, on every malloc slow path: `list = atomic_exchange(&heap->notified_slabs, NULL, acquire)`. For each slab (read `notify_next` before touching it): if `in_full`, move it to the front of its class's active list and clear `in_full`.
-- The owner never retires (6.5) a slab whose state is BUSY. A pusher in BUSY state still writes to the slab's `remote_free`.
-- When the owner takes a slab off the full list for any other reason (a local free into it), it clears `in_full` and CASes the state from WATCH to NONE, keeping the pointer bits. If the state is BUSY the CAS fails and nothing more is needed: the pusher finishes and the stale entry in `notified_slabs` is harmless.
-- Retiring a slab clears `in_full`. Processing an entry from `notified_slabs` whose slab is not `in_full` (already moved back, or retired and reused) does nothing.
-- A slab is in `notified_slabs` at most once. Only the WATCH to BUSY transition pushes it, only the owner sets WATCH, and WATCH is set only inside the malloc slow path after that same call has drained `notified_slabs` (the drain is the first thing the slow path does). So any earlier entry for the slab has been popped before the slab can be watched again, and `notify_next` is never overwritten while the slab is still in the list.
+- Owner moving a slab to its full list: CAS `remote_free` from exactly `(0 | NONE)` to `(0 | WATCH)` (`ym_slab_try_watch`). If the CAS fails (blocks arrived, or NOTIFIED), do not move it.
+- Pusher seeing WATCH: its push CAS stores NOTIFIED in the same step (6.1). Then `notify_owner`: `heap = atomic_load(&slab->owner, acquire)`; `slab->notify_next = head`, then CAS-push the slab onto `heap->notified_slabs` (acq_rel on success, relaxed on failure; the loop rewrites `notify_next`). The pusher does nothing more to the state.
+- Owner drain, the first step of every malloc slow path, of thread exit and of `ym_cache_reap`: `list = atomic_exchange(&heap->notified_slabs, NULL, acquire)`. For each slab: read `notify_next` first, then `ym_slab_clear_notified` (CAS NOTIFIED to NONE keeping the pointer bits, release so the plain read of `notify_next` cannot sink past it), then, if `in_full`, move it to the front of its class's active list and clear `in_full`.
+- When the owner takes a slab off the full list for any other reason (a local free into it), it clears `in_full` and calls `ym_slab_unwatch` (WATCH to NONE, keeping pointer bits; nothing happens in any other state).
+- Exit and reap collect full-list slabs; any slab that ends up with free blocks goes back to the active list (`ym_heap_unfull_if_free`), so a full-list slab never holds free blocks.
+
+Invariants:
+
+1. `state == NOTIFIED` exactly when a notifier is in flight or the slab is linked in `notified_slabs`. `try_watch` needs NONE and retire needs NONE or WATCH (`ym_slab_can_retire`), so a listed slab can be neither re-watched nor retired, and `notify_next` is never rewritten while the slab is listed.
+2. A node in the owner's private drained list cannot be re-notified while the drain loop runs: re-notification needs WATCH, and only the owner sets WATCH, after the loop. That is why the Treiber push onto `notified_slabs` has no ABA problem.
+3. Retiring a WATCH slab is safe: `used == 0` means no block of the slab is outstanding anywhere, including in other threads' remote batches, so no pusher can exist.
 
 ### 6.4 Collect
 
@@ -296,7 +297,7 @@ A slab on the owner's full list is not visited by malloc, so a remote free must 
 
 ### 6.5 Retire
 
-When `used` reaches 0 in the owner (local free or after collect), and the state is not BUSY, and the slab is not the only active slab of its class, the slab is removed from its class list and returned to its segment's free mask. Keeping the last slab of a class avoids thrashing on alloc/free cycles. Memory return to the OS is session 4.
+When `used` reaches 0 in the owner (local free or after collect), and `ym_slab_can_retire(slab)` holds, and the slab is not the only active slab of its class, the slab is removed from its class list and returned to its segment's free mask. Keeping the last slab of a class avoids thrashing on alloc/free cycles. Memory return to the OS is session 4.
 
 ## 7. Thread lifecycle and the heap pool
 
