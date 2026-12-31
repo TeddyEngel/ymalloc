@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "platform/thread.h"
 #include "segment.h"
 #include "size_class.h"
 #include "ym_slab.h"
@@ -130,5 +131,33 @@ ym_slab_t* ym_heap_new_slab(ym_heap_t* heap, unsigned class_index);
  * (block i at start + i * object_size, called with constructed_size), then
  * returns the slab to its segment. Owner thread only. */
 void ym_heap_retire_slab(ym_heap_t* heap, ym_slab_t* slab);
+
+/* Heap of the calling thread; &ym_empty_heap when the slot is unset (section 7). */
+YM_INLINE ym_heap_t* ym_heap_thread(void)
+{
+	void* value = ym_thread_slot_get();
+	return value != NULL ? (ym_heap_t*)value : &ym_empty_heap;
+}
+
+/* Binds the calling thread's slot to a heap from the pool, or a new one (section 7). */
+ym_heap_t* ym_heap_bind(void);
+
+/* Moves notified full slabs back to the front of their active lists (section 6.3). */
+void ym_heap_drain_notified(ym_heap_t* heap);
+
+/* Malloc slow path for strategy A: collect, refill, watch, new slab (section 5.3). */
+void* ym_heap_allocate_slow(ym_heap_t* heap, unsigned class_index);
+
+/* Owner free slow path: unwatch full slabs and retire empty ones (section 5.4). */
+void ym_heap_free_local_slow(ym_heap_t* heap, ym_slab_t* slab);
+
+/* Remote free entry point; pushes the block and notifies the owner (section 6.1). */
+void ym_heap_free_remote(ym_heap_t* heap, ym_slab_t* slab, void* pointer);
+
+/* Flushes the heap's remote cache; a no-op until the batching task (section 6.2). */
+void ym_heap_flush_remote(ym_heap_t* heap);
+
+/* Number of heaps ym_heap_create handed out; tests only. */
+size_t ym_heap_debug_created_count(void);
 
 #endif

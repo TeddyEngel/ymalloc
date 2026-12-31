@@ -4,11 +4,14 @@
 
 #include "platform/atomic.h"
 #include "platform/thread.h"
+#include "heap.h"
 
 /* ym_thread_slot_initialize is once-only: the key, and with it the exit
  * callback, is created on the first call and shared by every test. The
- * callback records the value it saw under a mutex because it runs on the
- * exiting thread. */
+ * library constructor (heap.c) wins that race, so the exit destructor is
+ * heap_thread_exit: an exiting thread with a real heap in its slot hands
+ * the heap to the pool (section 7). Tests therefore never leave a foreign
+ * pointer in a thread that is about to exit. */
 static pthread_mutex_t test_exit_lock = PTHREAD_MUTEX_INITIALIZER;
 static void* test_exit_value;
 static int test_exit_call_count;
@@ -93,6 +96,9 @@ static void* test_other_thread_set_and_read(void* argument)
 	test_other_thread_arguments_t* arguments = argument;
 	ym_thread_slot_set(arguments->own_value);
 	arguments->result.slot_value = ym_thread_slot_get();
+	/* Clear the slot before exiting: the exit destructor treats the value
+	 * as a heap, and this value is not one. */
+	ym_thread_slot_set(NULL);
 	return NULL;
 }
 
@@ -163,32 +169,26 @@ static void* test_thread_sets_slot_and_exits(void* argument)
 	return NULL;
 }
 
-void test_ThreadExit_WithSlotSet_CallsExitFunctionWithValue(void)
+/* The exit destructor is the library's heap_thread_exit (section 7): a
+ * thread exiting with a heap in its slot hands the heap to the pool, and
+ * the next ym_heap_bind adopts it. */
+void test_ThreadExit_WithHeap_SendsHeapToPool(void)
 {
 	// Arrange
-	static int value_storage;
-	void* value = &value_storage;
-	TEST_ASSERT_EQUAL_INT(0, ym_thread_slot_initialize(test_thread_exit_callback));
+	ym_heap_t* heap = ym_heap_create();
+	TEST_ASSERT_NOT_NULL(heap);
 
-	pthread_mutex_lock(&test_exit_lock);
-	test_exit_value = NULL;
-	test_exit_call_count = 0;
-	pthread_mutex_unlock(&test_exit_lock);
-
+	// Act: the thread exits while the slot holds the heap.
 	pthread_t thread;
-
-	// Act
-	pthread_create(&thread, NULL, test_thread_sets_slot_and_exits, value);
+	pthread_create(&thread, NULL, test_thread_sets_slot_and_exits, heap);
 	pthread_join(thread, NULL);
 
-	// Assert
-	pthread_mutex_lock(&test_exit_lock);
-	void* seen_value = test_exit_value;
-	int call_count = test_exit_call_count;
-	pthread_mutex_unlock(&test_exit_lock);
+	// Assert: the exited thread's heap came back through the pool.
+	ym_heap_t* adopted = ym_heap_bind();
+	TEST_ASSERT_EQUAL_PTR(heap, adopted);
 
-	TEST_ASSERT_EQUAL_INT(1, call_count);
-	TEST_ASSERT_EQUAL_PTR(value, seen_value);
+	ym_thread_slot_set(NULL);
+	ym_heap_destroy_for_tests(heap);
 }
 
 void run_thread_tests(void)
@@ -199,5 +199,5 @@ void run_thread_tests(void)
 	RUN_TEST(test_SlotGet_OtherThread_SeesItsOwnValue);
 	RUN_TEST(test_SlotIsDirect_OnAppleArm64_ReturnsOne);
 	RUN_TEST(test_SlotIsReady_AfterInitialize_ReturnsOne);
-	RUN_TEST(test_ThreadExit_WithSlotSet_CallsExitFunctionWithValue);
+	RUN_TEST(test_ThreadExit_WithHeap_SendsHeapToPool);
 }

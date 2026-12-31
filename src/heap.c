@@ -7,8 +7,12 @@
 
 #include <assert.h>
 #include <pthread.h>
+#include <stdlib.h>
+#include <unistd.h>
 
+#include "platform/lock.h"
 #include "platform/os.h"
+#include "platform/thread.h"
 #include "segment.h"
 #include "size_class.h"
 #include "ym_slab.h"
@@ -33,6 +37,13 @@ ym_slab_t ym_empty_slab;
  * ym_heap_library_initialize fills with &ym_empty_slab; the heap is only
  * valid after that call has run. */
 ym_heap_t ym_empty_heap;
+
+/* Heaps whose threads exited (section 7). Protected by pool_lock. */
+static ym_lock_t pool_lock = YM_LOCK_INITIALIZER;
+static ym_heap_t* pool_head;
+/* Number of heaps ym_heap_create handed out; tests only. */
+static _Atomic size_t heap_created_count;
+static void heap_thread_exit(void* value);
 
 /* Rounded-up size of a heap allocation: one or more OS pages. */
 static size_t heap_memory_size(void)
@@ -76,6 +87,8 @@ ym_heap_t* ym_heap_create(void)
 	ym_heap_t* heap = ym_os_reserve_aligned(heap_memory_size(), ym_os_page_size());
 	if (heap == NULL)
 		return NULL;
+
+	ym_atomic_fetch_add_relaxed(&heap_created_count, 1); /* relaxed: test counter, no ordering needed */
 
 	/* The platform layer returns zeroed memory; only the direct table
 	 * needs filling (4.1). */
@@ -253,4 +266,230 @@ void ym_heap_retire_slab(ym_heap_t* heap, ym_slab_t* slab)
 	}
 
 	ym_segment_return_slab(slab);
+}
+/* Library start-up (section 7): fills the descriptors and creates the TLS
+ * key before any malloc runs. */
+__attribute__((constructor(101)))
+static void heap_library_constructor(void)
+{
+	ym_heap_library_initialize();
+	ym_thread_slot_initialize(heap_thread_exit);
+}
+
+size_t ym_heap_debug_created_count(void)
+{
+	return ym_atomic_load_relaxed(&heap_created_count);
+}
+
+/* Binds the calling thread's slot (section 7): pops a heap from the pool
+ * under the pool lock, or creates a new one when the pool is empty. */
+ym_heap_t* ym_heap_bind(void)
+{
+	ym_heap_library_initialize();
+	ym_thread_slot_initialize(heap_thread_exit);
+
+	ym_lock_acquire(&pool_lock);
+	ym_heap_t* heap = pool_head;
+	if (heap != NULL)
+	{
+		pool_head = heap->pool_next;
+		heap->pool_next = NULL;
+	}
+	ym_lock_release(&pool_lock);
+
+	if (heap == NULL)
+		heap = ym_heap_create();
+	if (heap == NULL)
+		return NULL;
+
+	ym_thread_slot_set(heap);
+	return heap;
+}
+
+/* Collects every slab on one class list and retires the empty ones
+ * (section 7, thread exit). */
+static void heap_exit_walk_list(ym_heap_t* heap, ym_slab_t** list)
+{
+	ym_slab_t* slab = *list;
+	while (slab != NULL)
+	{
+		ym_slab_t* next = slab->next;
+		ym_slab_collect(slab);
+		if (slab->used == 0 && ym_slab_notify_state(slab) != YM_NOTIFY_BUSY)
+			ym_heap_retire_slab(heap, slab);
+		slab = next;
+	}
+}
+
+/* Thread-exit destructor (section 7): flush, drain, collect and retire
+ * every slab, then push the heap onto the pool. */
+static void heap_thread_exit(void* value)
+{
+	ym_heap_t* heap = (ym_heap_t*)value;
+	if (heap == NULL || heap == &ym_empty_heap)
+		return;
+
+	ym_heap_flush_remote(heap);
+	ym_heap_drain_notified(heap);
+
+	for (unsigned class_index = 0; class_index < YM_CLASS_LIMIT; class_index++)
+	{
+		heap_exit_walk_list(heap, &heap->queues[class_index].active);
+		heap_exit_walk_list(heap, &heap->queues[class_index].full);
+	}
+
+	ym_lock_acquire(&pool_lock);
+	heap->pool_next = pool_head;
+	pool_head = heap;
+	ym_lock_release(&pool_lock);
+
+	ym_thread_slot_set(NULL);
+}
+
+/* Moves every slab on the notified list back to the front of its class's
+ * active list (section 6.3). Owner thread only. */
+void ym_heap_drain_notified(ym_heap_t* heap)
+{
+	/* acquire: pairs with the release CAS in heap_notify_owner */
+	ym_slab_t* slab = ym_atomic_exchange_acquire(&heap->notified_slabs, NULL);
+	while (slab != NULL)
+	{
+		ym_slab_t* next = slab->notify_next;
+		if (slab->in_full)
+		{
+			ym_heap_queue_remove(heap, &heap->queues[slab->class_index].full, slab, slab->class_index);
+			slab->in_full = 0;
+			ym_heap_queue_push_front(heap, &heap->queues[slab->class_index].active, slab, slab->class_index);
+		}
+		slab = next;
+	}
+}
+
+/* Malloc slow path for strategy A (section 5.3): collect and refill the
+ * active list, watch slabs that stay full, else take a new slab. Owner
+ * thread only. */
+void* ym_heap_allocate_slow(ym_heap_t* heap, unsigned class_index)
+{
+	assert(heap != NULL);
+	assert(heap != &ym_empty_heap);
+	assert(class_index < YM_CLASS_LIMIT);
+
+	ym_heap_flush_remote(heap);
+	ym_heap_drain_notified(heap);
+
+	const ym_class_descriptor_t* descriptor = &ym_class_descriptors[class_index];
+	ym_class_queue_t* queue = &heap->queues[class_index];
+
+	ym_slab_t* slab = queue->active;
+	while (slab != NULL)
+	{
+		ym_slab_t* next_slab = slab->next;
+		if (!ym_slab_collect(slab))
+			ym_slab_refill(slab, descriptor->constructor, descriptor->constructed_size);
+		if (slab->free != NULL)
+		{
+			if (slab != queue->active)
+			{
+				ym_heap_queue_remove(heap, &queue->active, slab, class_index);
+				ym_heap_queue_push_front(heap, &queue->active, slab, class_index);
+			}
+			return ym_slab_pop(slab);
+		}
+		if (ym_slab_try_watch(slab))
+		{
+			ym_heap_queue_remove(heap, &queue->active, slab, class_index);
+			slab->in_full = 1;
+			ym_heap_queue_push_front(heap, &queue->full, slab, class_index);
+		}
+		slab = next_slab;
+	}
+
+	slab = ym_heap_new_slab(heap, class_index);
+	if (slab == NULL)
+		return NULL;
+	ym_slab_refill(slab, descriptor->constructor, descriptor->constructed_size);
+	return ym_slab_pop(slab);
+}
+
+/* Owner free slow path (section 5.4): unwatch full slabs that got a local
+ * free back, and retire slabs that are empty and not BUSY. Owner thread only. */
+void ym_heap_free_local_slow(ym_heap_t* heap, ym_slab_t* slab)
+{
+	assert(heap != NULL);
+	assert(slab != NULL);
+
+	if (slab->in_full)
+	{
+		ym_heap_queue_remove(heap, &heap->queues[slab->class_index].full, slab, slab->class_index);
+		slab->in_full = 0;
+		ym_slab_unwatch(slab);
+		ym_heap_queue_push_front(heap, &heap->queues[slab->class_index].active, slab, slab->class_index);
+	}
+
+	if (slab->used != 0)
+		return;
+
+	ym_class_queue_t* queue = &heap->queues[slab->class_index];
+	if (queue->active == slab && slab->next == NULL)
+		return;
+	if (ym_slab_notify_state(slab) == YM_NOTIFY_BUSY)
+		return;
+
+	ym_heap_retire_slab(heap, slab);
+}
+
+/* Aborts with a clear message for the strategies session 2 adds (section 8). */
+static YM_COLD YM_NOINLINE void heap_strategy_unsupported(void)
+{
+	ssize_t written = write(STDERR_FILENO, "ymalloc: strategy not implemented\n", 34);
+	(void)written;
+	abort();
+}
+
+/* Tells the owning heap about a remote free into a watched slab
+ * (section 6.3): pushes the slab onto heap->notified_slabs, then CASes the
+ * state from BUSY back to NONE. Any thread. */
+static void heap_notify_owner(ym_slab_t* slab)
+{
+	/* acquire: pairs with the release store in ym_slab_initialize */
+	ym_heap_t* owner = ym_atomic_load_acquire(&slab->owner);
+	ym_slab_t* head = ym_atomic_load_relaxed(&owner->notified_slabs);
+	for (;;)
+	{
+		slab->notify_next = head;
+		/* release: pairs with the acquire exchange in ym_heap_drain_notified */
+		if (ym_atomic_cas_weak_release(&owner->notified_slabs, &head, slab))
+			break;
+	}
+	/* ABA cannot happen because a slab is pushed at most once per watch cycle
+	 * and the owner drains before it can watch again (DESIGN 6.3). */
+	ym_slab_finish_notify(slab);
+}
+
+/* Remote free entry point (section 6.1): pushes the block onto the slab's
+ * remote list and notifies the owner when the slab was watched. Any thread. */
+void ym_heap_free_remote(ym_heap_t* heap, ym_slab_t* slab, void* pointer)
+{
+	(void)heap;
+
+	switch (slab->strategy)
+	{
+	case YM_STRATEGY_A:
+	{
+		ym_block_t* block = (ym_block_t*)pointer;
+		if (ym_slab_remote_push(slab, block, block, 1))
+			heap_notify_owner(slab);
+		return;
+	}
+	default:
+		heap_strategy_unsupported();
+	}
+}
+
+/* Flushes the heap's remote cache (section 6.2); the remote cache arrives
+ * in the batching task. */
+void ym_heap_flush_remote(ym_heap_t* heap)
+{
+	(void)heap;
+	/* remote cache arrives in the batching task (DESIGN 6.2) */
 }
