@@ -137,9 +137,11 @@ void ym_large_free(ym_segment_t* region)
 
 	large_release_list_t released;
 	released.count = 0;
-	uint64_t now = ym_os_now_nanoseconds();
 
 	ym_lock_acquire(&large_cache_lock);
+	/* Read under the lock: entries are appended in lock order, so freed_at
+	 * never exceeds now and the age subtraction cannot wrap. */
+	uint64_t now = ym_os_now_nanoseconds();
 
 	/* Drop entries whose age reached the decay time. The array is ordered
 	 * oldest first, so the sweep stops at the first fresh entry. The test is
