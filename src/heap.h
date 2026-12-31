@@ -57,6 +57,7 @@ typedef struct ym_remote_batch_s
 typedef struct ym_remote_cache_s
 {
 	ym_remote_batch_t batches[YM_REMOTE_BATCH_COUNT];   /* 16 */
+	uint32_t pending_batches;                           /* owner only: number of non-empty entries */
 } ym_remote_cache_t;
 
 typedef struct ym_heap_s

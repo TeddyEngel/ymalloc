@@ -504,7 +504,7 @@ static void heap_notify_owner(ym_slab_t* slab)
 /* Flushes one remote batch entry (section 6.2): pushes the chain onto the
  * slab's remote list, notifies the owner when the push reached a watched
  * slab, and clears the entry. Any thread; entries belong to one heap. */
-static void heap_remote_batch_flush(ym_remote_batch_t* batch)
+static void heap_remote_batch_flush(ym_heap_t* heap, ym_remote_batch_t* batch)
 {
 	if (batch->slab == NULL)
 		return;
@@ -514,7 +514,23 @@ static void heap_remote_batch_flush(ym_remote_batch_t* batch)
 	batch->first = NULL;
 	batch->last = NULL;
 	batch->count = 0;
+	assert(heap->remote_cache.pending_batches > 0);
+	heap->remote_cache.pending_batches--;
 }
+
+#ifndef NDEBUG
+/* Debug: number of non-empty batch entries; must equal pending_batches. */
+static unsigned heap_open_batch_count(const ym_heap_t* heap)
+{
+	unsigned count = 0;
+	for (unsigned index = 0; index < YM_REMOTE_BATCH_COUNT; index++)
+	{
+		if (heap->remote_cache.batches[index].slab != NULL)
+			count++;
+	}
+	return count;
+}
+#endif
 
 /* Remote free entry point (section 6.1): batches the block in the freeing
  * thread's remote cache (section 6.2) and flushes the entry when it reaches
@@ -536,7 +552,9 @@ void ym_heap_free_remote(ym_heap_t* heap, ym_slab_t* slab, void* pointer)
 		ym_remote_batch_t* batch = &heap->remote_cache.batches[((uintptr_t)slab >> 7) % YM_REMOTE_BATCH_COUNT];
 		if (batch->slab != slab)
 		{
-			heap_remote_batch_flush(batch);
+			heap_remote_batch_flush(heap, batch);
+			/* the entry becomes non-empty for this slab (flush left it empty) */
+			heap->remote_cache.pending_batches++;
 			batch->slab = slab;
 			batch->last = block;
 			batch->first = NULL;
@@ -545,7 +563,7 @@ void ym_heap_free_remote(ym_heap_t* heap, ym_slab_t* slab, void* pointer)
 		batch->first = block;
 		batch->count++;
 		if (batch->count >= YM_REMOTE_BATCH_LIMIT)
-			heap_remote_batch_flush(batch);
+			heap_remote_batch_flush(heap, batch);
 		return;
 	}
 	default:
@@ -559,6 +577,17 @@ void ym_heap_flush_remote(ym_heap_t* heap)
 {
 	if (heap == &ym_empty_heap)
 		return;
+	if (heap->remote_cache.pending_batches == 0)
+	{
+#ifndef NDEBUG
+		assert(heap_open_batch_count(heap) == 0);
+#endif
+		return;
+	}
 	for (unsigned index = 0; index < YM_REMOTE_BATCH_COUNT; index++)
-		heap_remote_batch_flush(&heap->remote_cache.batches[index]);
+		heap_remote_batch_flush(heap, &heap->remote_cache.batches[index]);
+#ifndef NDEBUG
+	assert(heap_open_batch_count(heap) == 0);
+#endif
+	assert(heap->remote_cache.pending_batches == 0);
 }
