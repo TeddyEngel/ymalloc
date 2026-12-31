@@ -393,9 +393,58 @@ A process-wide large cache keeps up to 16 freed regions (at most 64 MiB in total
 
 ### 12.5 Strategies B and C
 
-Both use a per-heap pseudo-slab per class, a `ym_slab_t` embedded in the heap (an array `pseudo[YM_CLASS_LIMIT]` would cost too much; use a small table of 16 pseudo-slabs allocated on first use and indexed through `queues[class].pseudo`). The pseudo-slab's `free` list is what the fast path pops. Its `owner` is NULL so frees always take the remote path, which dispatches on the strategy byte of the real slab the block came from.
+Session 2 implements B and C behind the strategy byte, selectable per size class with `ym_class_set_strategy(class_index, strategy)` before any allocation of that class (tests and the optimizer use it; session 3 decides the defaults). Only size classes (index below `YM_SIZE_CLASS_COUNT`) can use B or C; caches stay on A, so every B or C block links through offset 0. At most `YM_PSEUDO_SLAB_LIMIT` (16) classes may use B or C at once; `ym_class_set_strategy` returns -1 beyond that.
 
-- B: real slabs belong to a shared per-class pool protected by a `ym_lock_t`; their `owner` is `&ym_shared_owner` (a static dummy heap). Refill takes up to `batch` blocks from the shared slabs under the lock into the pseudo-slab. Free pushes the block onto the pseudo-slab's `local_free`; when it holds `batch` blocks, they go back under the lock (`ym_slab_push_local` on the real slab of each block, which is fine under the lock because the shared owner is the lock).
-- C: the pseudo-slab's `free` is the loaded magazine and `local_free` the previous magazine, both counted. Full magazines go to a per-class depot (lock-protected stack of chains with counts); empty ones are just counters. Refill swaps in a full magazine from the depot, else takes blocks from real slabs owned by `&ym_depot_owner` under the depot lock.
+#### 12.5.1 Slab pools
 
-Session 2 implements B and C behind the strategy byte, selectable per class with `ym_class_set_strategy(class_index, strategy)` before any allocation of that class (tests and the optimizer use it). Session 3 decides the defaults.
+B and C share one building block, a slab pool (`src/slab_pool.c`):
+
+```c
+typedef struct ym_slab_pool_s
+{
+	ym_lock_t lock;          /* guards everything below and every slab the pool owns */
+	ym_heap_t* owner;        /* pool heap: owns the pool's segments and slab lists; created on first use */
+} ym_slab_pool_t;
+```
+
+- The pool heap is an ordinary heap from `ym_heap_create`, never bound to a thread. It owns segments and keeps the class lists, so the pool reuses `ym_heap_new_slab`, `ym_slab_refill`, `ym_slab_push_local` and `ym_heap_retire_slab` unchanged, always under `pool->lock`. Real slabs of a pool have `owner == pool->owner`, which no thread's heap ever equals, so `ym_free` of a pool block always reaches `ym_heap_free_remote`.
+- `ym_slab_pool_take(pool, class_index, maximum, &first, &last)` returns up to `maximum` blocks chained through `next` (at least one unless the OS refuses memory): it pops from the head slab of the class's active list (collect local, then carve), moves exhausted slabs to the full list, and takes a new slab when the active list is empty.
+- `ym_slab_pool_return(pool, first, count)` gives a chain back: each block goes to `ym_slab_push_local` on its own real slab (`ym_slab_of`). A full-list slab that gets a block back moves to the active list; a slab whose `used` reaches 0 is retired unless it is the only active slab of its class.
+- Pool slabs never receive remote pushes, so their notify state stays NONE and retire is always allowed.
+
+There are two static pools, `ym_shared_pool` (B) and `ym_depot_pool` (C). One lock per pool, not per class: B and C serve rare or producer/consumer classes where the batch amortises the lock.
+
+#### 12.5.2 Pseudo-slabs
+
+Each heap embeds `ym_pseudo_slab_t pseudo_slabs[YM_PSEUDO_SLAB_LIMIT]` and `queues[class].pseudo` points at the one bound to a class (NULL until first use).
+
+```c
+typedef struct ym_pseudo_slab_s
+{
+	ym_slab_t slab;          /* the fast path pops slab.free; owner NULL, never inside a segment */
+	uint32_t free_count;     /* C: blocks on slab.free when the magazine was loaded, B: unused */
+	uint32_t local_count;    /* blocks on slab.local_free */
+	unsigned class_index;
+} ym_pseudo_slab_t;
+```
+
+- Binding (owner only, slow path): the first `ym_heap_allocate_slow` or remote free of a B or C class in a heap takes the next unused entry, sets `slab.object_size`, `class_index` and `strategy`, sets `queues[class].active = &pseudo->slab` and calls `ym_heap_update_direct`, so the unchanged fast paths pop from it.
+- `ym_heap_allocate_slow` dispatches on the class descriptor's strategy before touching the active list. `ym_heap_free_remote` dispatches on the real slab's strategy byte. Thread exit and `ym_cache_reap` skip the active lists of B and C classes and hand the pseudo-slab's blocks back instead (below).
+- A thread whose heap is `&ym_empty_heap` frees a B or C block straight into the pool with `ym_slab_pool_return(pool, block, 1)`.
+
+#### 12.5.3 Strategy B (shared slabs)
+
+- Allocate slow path: if `local_free` holds blocks, move them to `free` (this thread's own recent frees). Otherwise take `YM_POOL_BATCH` (32) blocks from `ym_shared_pool` into `free`.
+- Free: push onto `local_free`, `local_count++`. When `local_count` reaches `2 * YM_POOL_BATCH`, return `YM_POOL_BATCH` blocks to the pool.
+- Exit: return `free` and `local_free` to the pool and unbind.
+
+#### 12.5.4 Strategy C (magazines and depot)
+
+Magazine size `YM_MAGAZINE_SIZE` (32). The pseudo-slab's `free` is the loaded magazine, `local_free` the previous one.
+
+- Free: if `local_count < YM_MAGAZINE_SIZE`, push onto `local_free`. Otherwise push the full previous magazine (`local_free`, `YM_MAGAZINE_SIZE` blocks) onto the class's depot, then start a new previous magazine with this block.
+- Allocate slow path (`free` is empty): if `local_free` is not empty, swap it in (`free = local_free`, `local_free = NULL`, counts swap). Else pop a full magazine from the depot. Else take `YM_MAGAZINE_SIZE` blocks from `ym_depot_pool`.
+- Depot: per size class, under `ym_depot_pool.lock`, a static array of up to `YM_DEPOT_MAGAZINES_MAXIMUM` (64) full magazines used as a stack, each entry the first block of a chain of exactly `YM_MAGAZINE_SIZE` blocks linked through `next`. A push onto a full depot returns the magazine's blocks to the slab pool instead.
+- Exit: return `free` and `local_free` to the slab pool (not the depot) and unbind.
+
+Because B and C reuse the pseudo-slab shape, the fast paths in section 5 never branch on the strategy.

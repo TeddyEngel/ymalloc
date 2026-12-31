@@ -49,6 +49,8 @@ set(YM_SOURCES
   src/size_class.c
   src/segment.c
   src/large.c
+  src/slab_pool.c
+  src/strategy.c
   src/ym_slab.c
   src/heap.c
   src/ymalloc.c
@@ -82,6 +84,8 @@ add_executable(test_all
   tests/unit/test_heap.c
   tests/unit/test_ymalloc.c
   tests/unit/test_large.c
+  tests/unit/test_slab_pool.c
+  tests/unit/test_strategy.c
   tests/unit/test_os.c
   tests/unit/test_lock.c
   tests/unit/test_thread.c
@@ -120,6 +124,9 @@ ym_add_stress_test(stress_remote_batching)
 ym_add_stress_test(stress_remote_concurrent)
 ym_add_stress_test(stress_notify_bounce)
 ym_add_stress_test(stress_large_cache)
+ym_add_stress_test(stress_slab_pool)
+ym_add_stress_test(stress_strategy_b)
+ym_add_stress_test(stress_strategy_c)
 
 add_executable(ym_bench
   benchmarks/ym_bench.c
