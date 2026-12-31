@@ -27,9 +27,11 @@
 pthread_key_t ym_thread_slot_key;
 _Atomic int ym_thread_slot_mode;
 
-/* Written by the single initializing thread before pthread_once, read once
- * by the once routine. */
-static ym_thread_exit_function ym_thread_slot_exit_function;
+/* Installed by the first ym_thread_slot_initialize call with a strong CAS
+ * from NULL (acq_rel) and read once by the once routine with an acquire
+ * load, which pairs with that CAS. Atomic because ym_heap_bind can call
+ * initialize concurrently from several threads. */
+static _Atomic(ym_thread_exit_function) ym_thread_slot_exit_function;
 
 /* Written by the once routine, read after pthread_once returns in every
  * thread; pthread_once provides the ordering. */
@@ -82,8 +84,13 @@ static int ym_thread_slot_verify_direct_access(void)
 
 static void ym_thread_slot_create_key(void)
 {
+	/* acquire: pairs with the strong CAS from NULL in
+	 * ym_thread_slot_initialize that installed this function before the
+	 * once routine could run. */
+	ym_thread_exit_function exit_function =
+		ym_atomic_load_acquire(&ym_thread_slot_exit_function);
 	ym_thread_slot_create_result =
-		pthread_key_create(&ym_thread_slot_key, ym_thread_slot_exit_function);
+		pthread_key_create(&ym_thread_slot_key, exit_function);
 	if (ym_thread_slot_create_result != 0)
 		return;
 
@@ -99,10 +106,18 @@ static void ym_thread_slot_create_key(void)
 
 int ym_thread_slot_initialize(ym_thread_exit_function on_thread_exit)
 {
-	/* The contract is that initialize runs from a single thread before any
-	 * other use, so this write is safe; pthread_once serialises the key
-	 * creation itself and later calls are no-ops. */
-	ym_thread_slot_exit_function = on_thread_exit;
+	/* acquire: pairs with the release store in ym_thread_slot_create_key.
+	 * Once the key exists every later call is a no-op and never touches the
+	 * exit function again, which keeps concurrent ym_heap_bind callers off
+	 * the installation path. */
+	if (ym_atomic_load_acquire(&ym_thread_slot_mode) != YM_THREAD_SLOT_NOT_READY)
+		return 0;
+
+	/* Strong CAS from NULL with acq_rel: the first caller wins and keeps its
+	 * function, losers fall back to the installed one. The acquire side
+	 * pairs with the acquire load in ym_thread_slot_create_key. */
+	ym_thread_exit_function expected = NULL;
+	ym_atomic_cas_strong_acq_rel(&ym_thread_slot_exit_function, &expected, on_thread_exit);
 
 	pthread_once(&ym_thread_slot_once, ym_thread_slot_create_key);
 
