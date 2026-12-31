@@ -88,21 +88,6 @@ uint32_t ym_slab_carve(ym_slab_t* slab, ym_constructor_t constructor, size_t con
 	return carved;
 }
 
-/* Pops one block off the free list, honouring slab->link_offset. Returns NULL
- * when the free list is empty. Owner thread only. */
-void* ym_slab_pop(ym_slab_t* slab)
-{
-	assert(slab != NULL);
-
-	ym_block_t* block = slab->free;
-	if (block == NULL)
-		return NULL;
-
-	slab->free = ym_block_next(slab, block);
-	slab->used++;
-	return block;
-}
-
 /* Owner free path: pushes the block onto local_free and decrements used. The
  * block is linked through link_offset so constructed state before the link
  * survives. Owner thread only. */

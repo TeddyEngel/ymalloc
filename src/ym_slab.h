@@ -48,7 +48,18 @@ uint32_t ym_slab_carve(ym_slab_t* slab, ym_constructor_t constructor, size_t con
 
 /* Pops one block (honours link_offset). Returns NULL if slab->free is empty.
  * Increments used. Owner thread only. */
-void* ym_slab_pop(ym_slab_t* slab);
+YM_INLINE void* ym_slab_pop(ym_slab_t* slab)
+{
+	assert(slab != NULL);
+
+	ym_block_t* block = slab->free;
+	if (block == NULL)
+		return NULL;
+
+	slab->free = ym_block_next(slab, block);
+	slab->used++;
+	return block;
+}
 
 /* Owner free: pushes onto local_free (honours link_offset), decrements used.
  * Owner thread only. */
