@@ -11,9 +11,12 @@
  * path (section 6) and the rest of the collect routine land in a later task. */
 
 /* Initialises freshly taken slab metadata. The metadata struct is already
- * zeroed by ym_segment_take_slab; this fills in the class geometry and
+ * zeroed by ym_segment_take_span; this fills in the class geometry and
  * publishes the owner last, with a release store, so any thread that reads
- * slab->owner after receiving a pointer into the slab sees it (5.2). */
+ * slab->owner after receiving a pointer into the slab sees it (5.2). The
+ * slab must be a span head or a single slab taken from a segment, so
+ * span_slabs is at least 1; objects are carved across the whole span
+ * (12.1). */
 void ym_slab_initialize(ym_slab_t* slab, ym_segment_t* segment, struct ym_heap_s* owner,
 	uint32_t object_size, uint32_t link_offset, uint16_t class_index, uint8_t strategy)
 {
@@ -22,7 +25,10 @@ void ym_slab_initialize(ym_slab_t* slab, ym_segment_t* segment, struct ym_heap_s
 	assert(owner != NULL);
 	assert(object_size >= 8);
 	assert((object_size % 8) == 0);
-	assert(object_size <= YM_SLAB_SIZE);
+	assert(slab->span_slabs >= 1); /* set by ym_segment_take_span */
+
+	size_t span_size = (size_t)slab->span_slabs * YM_SLAB_SIZE;
+	assert(object_size <= span_size);
 	assert(link_offset + 8 <= object_size);
 	assert(strategy <= YM_STRATEGY_C);
 
@@ -33,7 +39,7 @@ void ym_slab_initialize(ym_slab_t* slab, ym_segment_t* segment, struct ym_heap_s
 	slab->link_offset = link_offset;
 	slab->class_index = class_index;
 	slab->strategy = strategy;
-	slab->reserved = (uint32_t)(YM_SLAB_SIZE / object_size);
+	slab->reserved = (uint32_t)(span_size / object_size);
 	slab->capacity = 0;
 	slab->free = NULL;
 	slab->local_free = NULL;

@@ -37,35 +37,90 @@ void ym_segment_destroy(ym_segment_t* segment)
 	ym_os_release(segment, YM_SEGMENT_SIZE);
 }
 
-/* Takes the lowest-index free slab, clears its bit in the mask, decrements
- * free_slab_count, zeroes its metadata struct, and returns it. Returns NULL
- * when no slab is free. */
-ym_slab_t* ym_segment_take_slab(ym_segment_t* segment)
+/* Bit i is set in the result when bits i to i + count - 1 of mask are all
+ * set, so the lowest set bit is the lowest start of a free run of count. */
+static uint64_t free_run_starts(uint64_t mask, unsigned count)
 {
-	if (segment->free_slab_count == 0)
-		return NULL;
-
-	unsigned slab_index = (unsigned)__builtin_ctzll((unsigned long long)segment->free_slab_mask);
-
-	segment->free_slab_mask &= ~((uint64_t)1 << slab_index);
-	segment->free_slab_count--;
-
-	ym_slab_t* slab = &segment->slabs[slab_index];
-	memset(slab, 0, sizeof(*slab));
-	return slab;
+	uint64_t run = mask;
+	for (unsigned k = 1; k < count; k++)
+		run &= mask >> k;
+	return run;
 }
 
-/* Gives a slab back: asserts its bit is clear and its index is not 0, then
- * sets the bit and increments free_slab_count. */
+/* Takes the lowest run of count consecutive free slabs (count 1 to 63),
+ * clears their bits, decrements free_slab_count, zeroes the metadata of every
+ * slab in the run, writes span_slabs into the head and head_offset into the
+ * followers, and returns the head. Returns NULL when no such run exists. */
+ym_slab_t* ym_segment_take_span(ym_segment_t* segment, unsigned count)
+{
+	assert(count >= 1 && count <= YM_SLABS_PER_SEGMENT - 1);
+
+	uint64_t run = free_run_starts(segment->free_slab_mask, count);
+	if (run == 0)
+		return NULL;
+
+	unsigned head_index = (unsigned)__builtin_ctzll((unsigned long long)run);
+	uint64_t run_bits = (((uint64_t)1 << count) - 1) << head_index;
+
+	segment->free_slab_mask &= ~run_bits;
+	segment->free_slab_count -= count;
+
+	ym_slab_t* head = &segment->slabs[head_index];
+	for (unsigned offset = 0; offset < count; offset++)
+	{
+		ym_slab_t* slab = &segment->slabs[head_index + offset];
+		memset(slab, 0, sizeof(*slab));
+		slab->head_offset = (uint8_t)offset;
+	}
+	head->span_slabs = (uint8_t)count;
+
+	return head;
+}
+
+/* Gives a span back: asserts the head is a head (head_offset 0, index not 0,
+ * span_slabs at least 1) and that the run's bits are clear, sets the bits
+ * again, increments free_slab_count by span_slabs, clears the followers'
+ * head_offset. */
+void ym_segment_return_span(ym_slab_t* head)
+{
+	ym_segment_t* segment = ym_segment_of_slab(head);
+	size_t head_index = ym_slab_index_of_metadata(head);
+	unsigned span_slabs = head->span_slabs;
+	uint64_t span_bits;
+
+	assert(head->head_offset == 0); /* only span heads can be returned */
+	assert(head_index != 0);        /* slab 0 is the header, never returned */
+	assert(span_slabs >= 1);        /* single slabs are spans of one */
+
+	for (unsigned offset = 0; offset < span_slabs; offset++)
+		assert((segment->free_slab_mask & ((uint64_t)1 << (head_index + offset))) == 0);
+
+	span_bits = (((uint64_t)1 << span_slabs) - 1) << head_index;
+	segment->free_slab_mask |= span_bits;
+	segment->free_slab_count += span_slabs;
+
+	for (unsigned offset = 1; offset < span_slabs; offset++)
+		segment->slabs[head_index + offset].head_offset = 0;
+}
+
+/* 1 when a run of count consecutive free slabs exists, 0 otherwise. No side
+ * effects. */
+int ym_segment_can_take_span(const ym_segment_t* segment, unsigned count)
+{
+	if (count == 0 || count > YM_SLABS_PER_SEGMENT - 1)
+		return 0;
+
+	return free_run_starts(segment->free_slab_mask, count) != 0;
+}
+
+/* Takes the lowest-index free slab: ym_segment_take_span(segment, 1). */
+ym_slab_t* ym_segment_take_slab(ym_segment_t* segment)
+{
+	return ym_segment_take_span(segment, 1);
+}
+
+/* Gives a slab back: ym_segment_return_span(slab). */
 void ym_segment_return_slab(ym_slab_t* slab)
 {
-	ym_segment_t* segment = ym_segment_of_slab(slab);
-	size_t slab_index = ym_slab_index_of_metadata(slab);
-	uint64_t slab_bit = (uint64_t)1 << slab_index;
-
-	assert(slab_index != 0);                           /* slab 0 is the header, never returned */
-	assert((segment->free_slab_mask & slab_bit) == 0); /* the slab must not already be free */
-
-	segment->free_slab_mask |= slab_bit;
-	segment->free_slab_count++;
+	ym_segment_return_span(slab);
 }

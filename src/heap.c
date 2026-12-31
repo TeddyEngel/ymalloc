@@ -24,9 +24,8 @@
  * comment says otherwise. Nothing in this file allocates: all memory comes
  * from the platform layer. */
 
-/* Class descriptors (section 4.3). Small-class entries are filled by
- * ym_heap_library_initialize; cache entries are filled by ym_cache_create
- * in a later task. */
+/* Class descriptors (section 4.3). Size-class entries are filled by
+ * ym_heap_library_initialize; cache entries are filled by ym_cache_create. */
 ym_class_descriptor_t ym_class_descriptors[YM_CLASS_LIMIT];
 
 /* Read-only fallback slab (section 4.1): all zero, so free is NULL,
@@ -54,11 +53,23 @@ static size_t heap_memory_size(void)
 
 static pthread_once_t library_initialize_once = PTHREAD_ONCE_INIT;
 
-/* Fills the small-class descriptors and the direct entries of
+/* Slabs per span for a class (docs/DESIGN.md 12.1): at least 8 objects per
+ * span, at most 32 slabs (2 MiB). */
+static uint8_t class_span_slabs(uint32_t class_size)
+{
+	uint32_t slabs = (uint32_t)((8ull * class_size + YM_SLAB_SIZE - 1) / YM_SLAB_SIZE);
+	if (slabs < 1)
+		return 1;
+	if (slabs > 32)
+		return 32;
+	return (uint8_t)slabs;
+}
+
+/* Fills the size-class descriptors and the direct entries of
  * ym_empty_heap. Runs exactly once, under pthread_once. */
 static void library_initialize_body(void)
 {
-	for (unsigned class_index = 0; class_index < YM_SMALL_CLASS_COUNT; class_index++)
+	for (unsigned class_index = 0; class_index < YM_SIZE_CLASS_COUNT; class_index++)
 	{
 		uint32_t class_size = (uint32_t)ym_size_class_size(class_index);
 		ym_class_descriptor_t* descriptor = &ym_class_descriptors[class_index];
@@ -67,6 +78,7 @@ static void library_initialize_body(void)
 		descriptor->constructed_size = class_size;
 		descriptor->strategy = YM_STRATEGY_A;
 		descriptor->in_use = 1;
+		descriptor->span_slabs = class_span_slabs(class_size);
 		descriptor->constructor = NULL;
 		descriptor->destructor = NULL;
 	}
@@ -183,19 +195,19 @@ void ym_heap_queue_remove(ym_heap_t* heap, ym_slab_t** list, ym_slab_t* slab, un
 		ym_heap_update_direct(heap, class_index);
 }
 
-/* Returns a segment with at least one free slab, trying the segment
- * remembered from the last acquisition first, then walking the heap's
- * segment list. Creates a new segment and links it at the front when none
- * has a free slab (section 4.5). NULL on failure. Owner thread only. */
-static ym_segment_t* heap_segment_with_free_slab(ym_heap_t* heap)
+/* Returns a segment with a free run of count consecutive slabs, trying the
+ * segment remembered from the last acquisition first, then walking the
+ * heap's segment list. Creates a new segment and links it at the front when
+ * none has such a run (section 4.5). NULL on failure. Owner thread only. */
+static ym_segment_t* heap_segment_with_free_span(ym_heap_t* heap, unsigned count)
 {
 	ym_segment_t* segment = heap->last_segment_with_free_slab;
-	if (segment != NULL && segment->free_slab_count > 0)
+	if (segment != NULL && ym_segment_can_take_span(segment, count))
 		return segment;
 
 	for (segment = heap->segments; segment != NULL; segment = segment->next)
 	{
-		if (segment->free_slab_count > 0)
+		if (ym_segment_can_take_span(segment, count))
 		{
 			heap->last_segment_with_free_slab = segment;
 			return segment;
@@ -212,9 +224,10 @@ static ym_segment_t* heap_segment_with_free_slab(ym_heap_t* heap)
 	return segment;
 }
 
-/* Takes a slab from a segment, initialises it from the class descriptor
- * with owner = heap and pushes it at the front of the class's active list
- * (section 4.5). Returns the slab, or NULL when the OS refuses memory. */
+/* Takes a span of descriptor->span_slabs slabs from a segment, initialises
+ * the head from the class descriptor with owner = heap and pushes it at the
+ * front of the class's active list (section 4.5). Returns the head, or NULL
+ * when the OS refuses memory. */
 ym_slab_t* ym_heap_new_slab(ym_heap_t* heap, unsigned class_index)
 {
 	assert(heap != NULL);
@@ -222,15 +235,18 @@ ym_slab_t* ym_heap_new_slab(ym_heap_t* heap, unsigned class_index)
 	assert(class_index < YM_CLASS_LIMIT);
 	assert(ym_class_descriptors[class_index].in_use);
 
-	ym_segment_t* segment = heap_segment_with_free_slab(heap);
+	const ym_class_descriptor_t* descriptor = &ym_class_descriptors[class_index];
+	unsigned span_slabs = descriptor->span_slabs;
+	assert(span_slabs >= 1);
+
+	ym_segment_t* segment = heap_segment_with_free_span(heap, span_slabs);
 	if (segment == NULL)
 		return NULL;
 
-	ym_slab_t* slab = ym_segment_take_slab(segment);
+	ym_slab_t* slab = ym_segment_take_span(segment, span_slabs);
 	if (slab == NULL)
 		return NULL;
 
-	const ym_class_descriptor_t* descriptor = &ym_class_descriptors[class_index];
 	ym_slab_initialize(slab, segment, heap, descriptor->object_size,
 		descriptor->link_offset, (uint16_t)class_index, descriptor->strategy);
 

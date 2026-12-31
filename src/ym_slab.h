@@ -14,11 +14,12 @@
 typedef void (*ym_constructor_t)(void* object, size_t size);
 
 /* Initialises freshly taken slab metadata (already zeroed by
- * ym_segment_take_slab). start = ym_segment_slab_start(segment, index);
- * object_size = footprint incl. link padding (>= 8, multiple of 8);
- * reserved = YM_SLAB_SIZE / object_size; capacity 0; free/local_free NULL;
- * used 0; remote_free stored as 0 (relaxed); owner stored LAST with
- * ym_atomic_store_release. */
+ * ym_segment_take_span). The slab must have span_slabs >= 1, set by
+ * ym_segment_take_span. start = ym_segment_slab_start(segment, index);
+ * object_size = footprint incl. link padding (>= 8, multiple of 8, at most
+ * span_slabs * YM_SLAB_SIZE); reserved = span_slabs * YM_SLAB_SIZE /
+ * object_size; capacity 0; free/local_free NULL; used 0; remote_free stored
+ * as 0 (relaxed); owner stored LAST with ym_atomic_store_release. */
 void ym_slab_initialize(ym_slab_t* slab, ym_segment_t* segment, struct ym_heap_s* owner,
 	uint32_t object_size, uint32_t link_offset, uint16_t class_index, uint8_t strategy);
 

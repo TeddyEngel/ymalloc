@@ -353,7 +353,7 @@ To make internal state testable without exposing it in the public header, `src/y
 
 ### 12.1 Medium classes and spans
 
-Medium classes continue the small table at four classes per power of two, from 10240 up to `YM_MEDIUM_SIZE_MAXIMUM` = 262144 (256 KiB): 10240, 12288, 14336, 16384, 20480, ..., 229376, 262144. That is 24 more classes, so `YM_SMALL_CLASS_COUNT` becomes `YM_SIZE_CLASS_COUNT` = 57 and `YM_CLASS_LIMIT` grows by 24. `ym_size_class_of_large` covers every size above 1024 up to the medium maximum with the same formula.
+Medium classes continue the small table at four classes per power of two, from 10240 up to `YM_MEDIUM_SIZE_MAXIMUM` = 262144 (256 KiB): 10240, 12288, 14336, 16384, 20480, ..., 229376, 262144. That is 20 more classes. `YM_SMALL_CLASS_COUNT` (33) keeps meaning the classes served from single slabs, `YM_SIZE_CLASS_COUNT` = 53 counts all size classes, and `YM_CLASS_LIMIT` grows by 20. `ym_size_class_of_large` covers every size above 1024 up to the medium maximum with the same formula.
 
 A span is a run of `span_slabs` consecutive slabs in one segment that holds objects of one class. Every class gets `span_slabs = clamp(ceil(8 * class_size / YM_SLAB_SIZE), 1, 32)`: at least 8 objects per span, at most 32 slabs (2 MiB). Small classes up to 8192 keep `span_slabs = 1`, so session 1 behaviour is unchanged. The value lives in the class descriptor (`span_slabs`) and `ym_slab_initialize` computes `reserved = span_slabs * YM_SLAB_SIZE / object_size`.
 

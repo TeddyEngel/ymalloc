@@ -68,10 +68,91 @@ void test_Malloc_Zero_ReturnsNonNull(void)
 	ym_free(pointer);
 }
 
-void test_Malloc_AboveSmallMaximum_ReturnsNull(void)
+void test_Malloc_MediumSizes_ReturnWritableSixteenByteAlignedMemory(void)
+{
+	static const size_t sizes[] = { 8193, 10000, 16384, 50000, 65536, 100000, 262144 };
+
+	for (size_t index = 0; index < sizeof(sizes) / sizeof(sizes[0]); index++)
+	{
+		size_t size = sizes[index];
+
+		// Act
+		void* pointer = ym_malloc(size);
+
+		// Assert
+		TEST_ASSERT_NOT_NULL_MESSAGE(pointer, "size");
+		TEST_ASSERT_EQUAL_UINT64_MESSAGE(0, (uintptr_t)pointer % 16, "alignment");
+		memset(pointer, 0xA5, size);
+		unsigned char* bytes = pointer;
+		TEST_ASSERT_EQUAL_UINT8_MESSAGE(0xA5, bytes[0], "first byte");
+		TEST_ASSERT_EQUAL_UINT8_MESSAGE(0xA5, bytes[size - 1], "last byte");
+		ym_free(pointer);
+	}
+}
+
+void test_Malloc_ManyMediumBlocks_AreDistinctAndDoNotOverlap(void)
+{
+	const size_t block_count = 40;
+	const size_t block_size = 70000;
+
+	// Arrange
+	ym_heap_library_initialize();
+	uintptr_t* pointers = malloc(block_count * sizeof(uintptr_t));
+	TEST_ASSERT_NOT_NULL(pointers);
+	uintptr_t* expected_marks = malloc(block_count * 2 * sizeof(uintptr_t));
+	TEST_ASSERT_NOT_NULL(expected_marks);
+
+	// Act: allocate, then write the index into the first and last 8 bytes
+	for (size_t index = 0; index < block_count; index++)
+	{
+		void* pointer = ym_malloc(block_size);
+		TEST_ASSERT_NOT_NULL(pointer);
+		pointers[index] = (uintptr_t)pointer;
+		unsigned char* bytes = pointer;
+		memcpy(bytes, &index, sizeof(size_t));
+		memcpy(bytes + block_size - sizeof(size_t), &index, sizeof(size_t));
+		expected_marks[index * 2] = index;
+		expected_marks[index * 2 + 1] = index;
+	}
+
+	// Assert: the marks survived, and sorted blocks do not overlap
+	for (size_t index = 0; index < block_count; index++)
+	{
+		unsigned char* bytes = (unsigned char*)pointers[index];
+		size_t first_mark;
+		size_t last_mark;
+		memcpy(&first_mark, bytes, sizeof(size_t));
+		memcpy(&last_mark, bytes + block_size - sizeof(size_t), sizeof(size_t));
+		TEST_ASSERT_EQUAL_UINT64(expected_marks[index * 2], first_mark);
+		TEST_ASSERT_EQUAL_UINT64(expected_marks[index * 2 + 1], last_mark);
+	}
+	qsort(pointers, block_count, sizeof(uintptr_t), compare_uintptr_ascending);
+	for (size_t index = 0; index + 1 < block_count; index++)
+		TEST_ASSERT_TRUE(pointers[index] + block_size <= pointers[index + 1]);
+
+	for (size_t index = 0; index < block_count; index++)
+		ym_free((void*)pointers[index]);
+	free(pointers);
+	free(expected_marks);
+}
+
+void test_Free_MediumBlockThenMalloc_ReusesSpan(void)
 {
 	// Act
-	void* pointer = ym_malloc(8193);
+	void* first = ym_malloc(200000);
+	TEST_ASSERT_NOT_NULL(first);
+	ym_free(first);
+	void* second = ym_malloc(200000);
+
+	// Assert
+	TEST_ASSERT_EQUAL_PTR(first, second);
+	ym_free(second);
+}
+
+void test_Malloc_AboveMediumMaximum_ReturnsNull(void)
+{
+	// Act
+	void* pointer = ym_malloc(YM_MEDIUM_SIZE_MAXIMUM + 1);
 
 	// Assert
 	TEST_ASSERT_NULL(pointer);
@@ -787,7 +868,10 @@ void run_ymalloc_tests(void)
 {
 	RUN_TEST(test_Malloc_EverySmallSize_ReturnsWritableAlignedMemory);
 	RUN_TEST(test_Malloc_Zero_ReturnsNonNull);
-	RUN_TEST(test_Malloc_AboveSmallMaximum_ReturnsNull);
+	RUN_TEST(test_Malloc_MediumSizes_ReturnWritableSixteenByteAlignedMemory);
+	RUN_TEST(test_Malloc_ManyMediumBlocks_AreDistinctAndDoNotOverlap);
+	RUN_TEST(test_Free_MediumBlockThenMalloc_ReusesSpan);
+	RUN_TEST(test_Malloc_AboveMediumMaximum_ReturnsNull);
 	RUN_TEST(test_Free_Null_DoesNothing);
 	RUN_TEST(test_MallocFree_SameSize_ReusesBlock);
 	RUN_TEST(test_Malloc_ManyObjects_AllDistinctAndNonOverlapping);

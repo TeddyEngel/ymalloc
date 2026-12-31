@@ -163,6 +163,66 @@ void test_DirectRanges_EveryClass_CoverExactlyItsDirectEntries(void)
 	}
 }
 
+void test_SizeClassOfLarge_MediumBoundaries_MatchTable(void)
+{
+	// Arrange
+	/* For every medium class the exact class size must resolve to that
+	 * class, and one byte above the previous class must resolve to it. */
+
+	// Act and Assert
+	for (unsigned class_index = YM_SMALL_CLASS_COUNT; class_index < YM_SIZE_CLASS_COUNT; class_index++)
+	{
+		size_t class_size = ym_size_class_size(class_index);
+		TEST_ASSERT_EQUAL_UINT(class_index, ym_size_class_of(class_size));
+		TEST_ASSERT_EQUAL_UINT(class_index, ym_size_class_of(ym_size_class_size(class_index - 1) + 1));
+	}
+}
+
+void test_SizeClassOf_MediumMaximum_ReturnsLastClass(void)
+{
+	// Arrange
+	/* The largest request the table serves lands in the last class, whose
+	 * size is YM_MEDIUM_SIZE_MAXIMUM. */
+
+	// Act and Assert
+	TEST_ASSERT_EQUAL_UINT(YM_SIZE_CLASS_COUNT - 1, ym_size_class_of(YM_MEDIUM_SIZE_MAXIMUM));
+	TEST_ASSERT_EQUAL_UINT64((uint64_t)262144, (uint64_t)ym_size_class_size(YM_SIZE_CLASS_COUNT - 1));
+}
+
+void test_SizeClassSizes_MediumTable_IsStrictlyIncreasingFourPerPowerOfTwo(void)
+{
+	// Arrange
+	/* Sizes grow across the whole table, and the medium half keeps the
+	 * 2^b * (5, 6, 7, 8)/4 shape: multiples of 2048, doubling every four
+	 * classes. */
+
+	// Act and Assert
+	for (unsigned index = 1; index < YM_SIZE_CLASS_COUNT; index++)
+		TEST_ASSERT_TRUE(ym_size_class_sizes[index] > ym_size_class_sizes[index - 1]);
+	for (unsigned class_index = YM_SMALL_CLASS_COUNT; class_index < YM_SIZE_CLASS_COUNT; class_index++)
+	{
+		TEST_ASSERT_EQUAL_UINT(0, (unsigned)(ym_size_class_sizes[class_index] % 2048));
+		if (class_index + 4 < YM_SIZE_CLASS_COUNT)
+			TEST_ASSERT_EQUAL_UINT64((uint64_t)2 * ym_size_class_sizes[class_index],
+				(uint64_t)ym_size_class_sizes[class_index + 4]);
+	}
+}
+
+void test_SizeClassOf_EveryMediumSize_FitsWithAtMostTwentyFivePercentWaste(void)
+{
+	// Arrange
+	/* Sampled every 7 bytes to keep the loop short. The bound has the same
+	 * shape as the small-class waste test: waste * 4 <= class size. */
+
+	// Act and Assert
+	for (size_t size = 8193; size <= YM_MEDIUM_SIZE_MAXIMUM; size += 7)
+	{
+		size_t class_size = ym_size_class_size(ym_size_class_of(size));
+		TEST_ASSERT_TRUE(class_size >= size);
+		TEST_ASSERT_TRUE((class_size - size) * 4 <= class_size);
+	}
+}
+
 void run_size_class_tests(void)
 {
 	RUN_TEST(test_SizeClassSizes_Table_IsStrictlyIncreasing);
@@ -175,4 +235,8 @@ void run_size_class_tests(void)
 	RUN_TEST(test_SizeClassOf_SizesAboveEight_ReturnSixteenByteAlignedClassSize);
 	RUN_TEST(test_SizeClassWaste_AboveSixtyFour_IsAtMostTwentyFivePercent);
 	RUN_TEST(test_DirectRanges_EveryClass_CoverExactlyItsDirectEntries);
+	RUN_TEST(test_SizeClassOfLarge_MediumBoundaries_MatchTable);
+	RUN_TEST(test_SizeClassOf_MediumMaximum_ReturnsLastClass);
+	RUN_TEST(test_SizeClassSizes_MediumTable_IsStrictlyIncreasingFourPerPowerOfTwo);
+	RUN_TEST(test_SizeClassOf_EveryMediumSize_FitsWithAtMostTwentyFivePercentWaste);
 }

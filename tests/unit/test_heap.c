@@ -29,8 +29,85 @@ static void clear_descriptor(unsigned class_index)
 	descriptor->constructed_size = 0;
 	descriptor->strategy = 0;
 	descriptor->in_use = 0;
+	descriptor->span_slabs = 0;
 	descriptor->constructor = NULL;
 	descriptor->destructor = NULL;
+}
+
+void test_HeapLibraryInitialize_MediumClasses_HaveSpanSlabs(void)
+{
+	// Arrange and Act
+	ym_heap_library_initialize();
+
+	// Assert: every size class has a descriptor
+	for (unsigned class_index = 0; class_index < YM_SIZE_CLASS_COUNT; class_index++)
+	{
+		const ym_class_descriptor_t* descriptor = &ym_class_descriptors[class_index];
+		uint32_t class_size = (uint32_t)ym_size_class_size(class_index);
+		TEST_ASSERT_EQUAL_UINT(1, descriptor->in_use);
+		TEST_ASSERT_EQUAL_UINT(class_size, descriptor->object_size);
+		TEST_ASSERT_EQUAL_UINT(YM_STRATEGY_A, descriptor->strategy);
+	}
+
+	// Assert: small classes are spans of one slab
+	for (unsigned class_index = 0; class_index < YM_SMALL_CLASS_COUNT; class_index++)
+		TEST_ASSERT_EQUAL_UINT(1, ym_class_descriptors[class_index].span_slabs);
+
+	// Assert: medium spans hold at least 8 objects, at most 32 slabs
+	TEST_ASSERT_EQUAL_UINT(2, ym_class_descriptors[ym_size_class_of(16384)].span_slabs);
+	TEST_ASSERT_EQUAL_UINT(8, ym_class_descriptors[ym_size_class_of(65536)].span_slabs);
+	TEST_ASSERT_EQUAL_UINT(32, ym_class_descriptors[ym_size_class_of(262144)].span_slabs);
+}
+
+void test_HeapNewSlab_MediumClass_ReturnsSpanHeadWithReservedObjects(void)
+{
+	// Arrange
+	ym_heap_library_initialize();
+	ym_heap_t* heap = ym_heap_create();
+	TEST_ASSERT_NOT_NULL(heap);
+
+	// Act: the 16384-byte class is a span of two slabs
+	ym_slab_t* slab = ym_heap_new_slab(heap, ym_size_class_of(16384));
+	TEST_ASSERT_NOT_NULL(slab);
+
+	// Assert
+	TEST_ASSERT_EQUAL_UINT(2, slab->span_slabs);
+	TEST_ASSERT_EQUAL_UINT(8, slab->reserved); /* 2 * 64 KiB / 16 KiB */
+
+	ym_segment_t* segment = ym_segment_of_slab(slab);
+	/* A pointer into the second slab of the span maps back to the head. */
+	TEST_ASSERT_EQUAL_PTR(slab, ym_slab_of(segment, slab->start + YM_SLAB_SIZE + 5));
+
+	ym_heap_destroy_for_tests(heap);
+}
+
+void test_HeapRetireSlab_MediumSpan_ReturnsEverySlabToSegment(void)
+{
+	// Arrange
+	ym_heap_library_initialize();
+	ym_heap_t* heap = ym_heap_create();
+	TEST_ASSERT_NOT_NULL(heap);
+
+	ym_segment_t* segment = ym_segment_create(heap);
+	TEST_ASSERT_NOT_NULL(segment);
+	segment->next = heap->segments;
+	heap->segments = segment;
+	uint32_t free_slab_count_before = segment->free_slab_count;
+
+	// Act: the 65536-byte class takes a span of eight slabs
+	unsigned class_index = ym_size_class_of(65536);
+	ym_slab_t* slab = ym_heap_new_slab(heap, class_index);
+	TEST_ASSERT_NOT_NULL(slab);
+	TEST_ASSERT_EQUAL_UINT(0, slab->used);
+	TEST_ASSERT_TRUE(ym_slab_can_retire(slab));
+
+	ym_heap_retire_slab(heap, slab);
+
+	// Assert: the whole span went back
+	TEST_ASSERT_EQUAL_UINT(free_slab_count_before, segment->free_slab_count);
+	TEST_ASSERT_NULL(heap->queues[class_index].active);
+
+	ym_heap_destroy_for_tests(heap);
 }
 
 void test_LibraryInitialize_SmallDescriptors_MatchSizeClasses(void)
@@ -355,14 +432,15 @@ void test_RetireSlab_WithDestructorDescriptor_CallsDestructorPerCarvedBlock(void
 {
 	// Arrange: a cache descriptor at the first cache class index, 64-byte objects
 	ym_heap_library_initialize();
-	clear_descriptor(YM_SMALL_CLASS_COUNT);
+	clear_descriptor(YM_CACHE_CLASS_FIRST);
 
-	ym_class_descriptor_t* descriptor = &ym_class_descriptors[YM_SMALL_CLASS_COUNT];
+	ym_class_descriptor_t* descriptor = &ym_class_descriptors[YM_CACHE_CLASS_FIRST];
 	descriptor->object_size = 64;
 	descriptor->link_offset = 0;
 	descriptor->constructed_size = 64;
 	descriptor->strategy = YM_STRATEGY_A;
 	descriptor->in_use = 1;
+	descriptor->span_slabs = 1;
 	descriptor->destructor = counting_destructor;
 
 	destructor_call_count = 0;
@@ -371,7 +449,7 @@ void test_RetireSlab_WithDestructorDescriptor_CallsDestructorPerCarvedBlock(void
 	ym_heap_t* heap = ym_heap_create();
 	TEST_ASSERT_NOT_NULL(heap);
 
-	ym_slab_t* slab = ym_heap_new_slab(heap, YM_SMALL_CLASS_COUNT);
+	ym_slab_t* slab = ym_heap_new_slab(heap, YM_CACHE_CLASS_FIRST);
 	TEST_ASSERT_NOT_NULL(slab);
 	uint32_t carved = ym_slab_carve(slab, NULL, 64);
 	TEST_ASSERT_TRUE(carved > 0);
@@ -385,7 +463,7 @@ void test_RetireSlab_WithDestructorDescriptor_CallsDestructorPerCarvedBlock(void
 	TEST_ASSERT_EQUAL_size_t(64, destructor_last_size);
 
 	/* Leave the shared descriptor table clean for the other tests. */
-	clear_descriptor(YM_SMALL_CLASS_COUNT);
+	clear_descriptor(YM_CACHE_CLASS_FIRST);
 
 	ym_heap_destroy_for_tests(heap);
 }
@@ -404,4 +482,7 @@ void run_heap_tests(void)
 	RUN_TEST(test_QueueRemove_ActiveHead_UpdatesDirectToNextOrEmpty);
 	RUN_TEST(test_RetireSlab_ReturnsSlabToSegment);
 	RUN_TEST(test_RetireSlab_WithDestructorDescriptor_CallsDestructorPerCarvedBlock);
+	RUN_TEST(test_HeapLibraryInitialize_MediumClasses_HaveSpanSlabs);
+	RUN_TEST(test_HeapNewSlab_MediumClass_ReturnsSpanHeadWithReservedObjects);
+	RUN_TEST(test_HeapRetireSlab_MediumSpan_ReturnsEverySlabToSegment);
 }

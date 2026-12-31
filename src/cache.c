@@ -60,7 +60,7 @@ ym_cache_t* ym_cache_create(const char* name, size_t object_size, size_t align,
 	ym_lock_acquire(&cache_lock);
 	unsigned class_index = 0;
 	int slot_found = 0;
-	for (unsigned index = YM_SMALL_CLASS_COUNT; index < YM_CLASS_LIMIT; index++)
+	for (unsigned index = YM_CACHE_CLASS_FIRST; index < YM_CLASS_LIMIT; index++)
 	{
 		if (ym_class_descriptors[index].in_use == 0)
 		{
@@ -77,6 +77,7 @@ ym_cache_t* ym_cache_create(const char* name, size_t object_size, size_t align,
 		descriptor->constructed_size = (uint32_t)object_size;
 		descriptor->strategy = YM_STRATEGY_A;
 		descriptor->in_use = 1;
+		descriptor->span_slabs = 1; /* caches take single slabs */
 		descriptor->constructor = constructor;
 		descriptor->destructor = destructor;
 	}
@@ -85,7 +86,7 @@ ym_cache_t* ym_cache_create(const char* name, size_t object_size, size_t align,
 	if (!slot_found)
 		return NULL;
 
-	struct ym_cache_s* cache = &caches[class_index - YM_SMALL_CLASS_COUNT];
+	struct ym_cache_s* cache = &caches[class_index - YM_CACHE_CLASS_FIRST];
 	cache->class_index = class_index;
 	cache->object_size = object_size;
 	size_t name_length = 0;
