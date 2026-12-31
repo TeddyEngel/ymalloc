@@ -18,11 +18,14 @@
  * is correct, just slower. */
 #define YM_THREAD_SLOT_DIRECT_KEY_LIMIT 768
 
-/* Written once, during the first ym_thread_slot_initialize() call, under
- * ym_thread_slot_once, before any reader exists. Every later access only
- * reads them. */
+/* The key is written once, during the first ym_thread_slot_initialize()
+ * call, under ym_thread_slot_once. The mode starts at NOT_READY (zero
+ * initialisation) and is written once by the same pthread_once call, after
+ * the key exists, with a release store that publishes the key write. A
+ * thread can also read the mode before initialisation, which is why it is
+ * atomic. */
 pthread_key_t ym_thread_slot_key;
-int ym_thread_slot_direct;
+_Atomic int ym_thread_slot_mode;
 
 /* Written by the single initializing thread before pthread_once, read once
  * by the once routine. */
@@ -47,22 +50,22 @@ static void* ym_thread_slot_read_direct(void)
 	return ((void**)base)[ym_thread_slot_key];
 }
 
-/* Enables direct mode only if a value just written through
+/* Verifies direct mode only if a value just written through
  * pthread_setspecific is visible to the direct read. The slot is reset to
- * NULL afterwards: initialize runs before any thread sets a value. */
-static void ym_thread_slot_verify_direct_access(void)
+ * NULL afterwards: initialize runs before any thread sets a value. Returns
+ * 1 when the direct read verified, 0 otherwise. */
+static int ym_thread_slot_verify_direct_access(void)
 {
 	if (ym_thread_slot_key >= YM_THREAD_SLOT_DIRECT_KEY_LIMIT)
-		return;
+		return 0;
 
 	static char sentinel_storage;
 	void* sentinel_address = &sentinel_storage;
 
 	pthread_setspecific(ym_thread_slot_key, sentinel_address);
-	if (ym_thread_slot_read_direct() == sentinel_address)
-		ym_thread_slot_direct = 1;
-
+	int verified = ym_thread_slot_read_direct() == sentinel_address;
 	pthread_setspecific(ym_thread_slot_key, NULL);
+	return verified;
 }
 
 #else
@@ -70,8 +73,9 @@ static void ym_thread_slot_verify_direct_access(void)
 /* Direct TSD reads are Apple arm64 only; elsewhere the slot always falls
  * back to pthread_getspecific. A Linux __thread initial-exec path may come
  * later. */
-static void ym_thread_slot_verify_direct_access(void)
+static int ym_thread_slot_verify_direct_access(void)
 {
+	return 0;
 }
 
 #endif
@@ -83,7 +87,14 @@ static void ym_thread_slot_create_key(void)
 	if (ym_thread_slot_create_result != 0)
 		return;
 
-	ym_thread_slot_verify_direct_access();
+	if (ym_thread_slot_verify_direct_access())
+		/* release: publishes the key write; readers acquire-load the mode
+		 * before they use the key. */
+		ym_atomic_store_release(&ym_thread_slot_mode, YM_THREAD_SLOT_DIRECT);
+	else
+		/* release: pairs with the acquire loads in ym_thread_slot_get and
+		 * ym_thread_slot_set. */
+		ym_atomic_store_release(&ym_thread_slot_mode, YM_THREAD_SLOT_PTHREAD);
 }
 
 int ym_thread_slot_initialize(ym_thread_exit_function on_thread_exit)
@@ -100,10 +111,24 @@ int ym_thread_slot_initialize(ym_thread_exit_function on_thread_exit)
 
 void ym_thread_slot_set(void* value)
 {
+	/* acquire: pairs with the release store in ym_thread_slot_create_key, so
+	 * the key is visible before pthread_setspecific reads it. NOT_READY
+	 * means the key does not exist yet, so the set is a no-op. */
+	if (ym_atomic_load_acquire(&ym_thread_slot_mode) == YM_THREAD_SLOT_NOT_READY)
+		return;
 	pthread_setspecific(ym_thread_slot_key, value);
+}
+
+int ym_thread_slot_is_ready(void)
+{
+	/* relaxed: pairs with the release store in ym_thread_slot_create_key;
+	 * the mode is only used as a flag here, the key is not touched. */
+	return ym_atomic_load_relaxed(&ym_thread_slot_mode) != YM_THREAD_SLOT_NOT_READY;
 }
 
 int ym_thread_slot_is_direct(void)
 {
-	return ym_thread_slot_direct;
+	/* relaxed: pairs with the release store in ym_thread_slot_create_key;
+	 * the mode is only used as a flag here, the key is not touched. */
+	return ym_atomic_load_relaxed(&ym_thread_slot_mode) == YM_THREAD_SLOT_DIRECT;
 }

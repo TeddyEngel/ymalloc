@@ -2,6 +2,7 @@
 
 #include <pthread.h>
 
+#include "platform/atomic.h"
 #include "platform/thread.h"
 
 /* ym_thread_slot_initialize is once-only: the key, and with it the exit
@@ -133,9 +134,27 @@ void test_SlotIsDirect_OnAppleArm64_ReturnsOne(void)
 
 	// Assert
 	TEST_ASSERT_EQUAL_INT(1, direct);
+	/* relaxed: the mode was published by the release store inside
+	 * ym_thread_slot_initialize; this test only reads it as a flag. */
+	TEST_ASSERT_EQUAL_INT(YM_THREAD_SLOT_DIRECT,
+		ym_atomic_load_relaxed(&ym_thread_slot_mode));
 #else
 	TEST_IGNORE_MESSAGE("direct TSD reads are only used on Apple arm64");
 #endif
+}
+
+void test_SlotIsReady_AfterInitialize_ReturnsOne(void)
+{
+	// Arrange
+	/* initialize is once-only, so an earlier test may already have run it;
+	 * calling it again is harmless. */
+	TEST_ASSERT_EQUAL_INT(0, ym_thread_slot_initialize(test_thread_exit_callback));
+
+	// Act
+	int ready = ym_thread_slot_is_ready();
+
+	// Assert
+	TEST_ASSERT_EQUAL_INT(1, ready);
 }
 
 static void* test_thread_sets_slot_and_exits(void* argument)
@@ -179,5 +198,6 @@ void run_thread_tests(void)
 	RUN_TEST(test_SlotSet_ThenGet_ReturnsValue);
 	RUN_TEST(test_SlotGet_OtherThread_SeesItsOwnValue);
 	RUN_TEST(test_SlotIsDirect_OnAppleArm64_ReturnsOne);
+	RUN_TEST(test_SlotIsReady_AfterInitialize_ReturnsOne);
 	RUN_TEST(test_ThreadExit_WithSlotSet_CallsExitFunctionWithValue);
 }

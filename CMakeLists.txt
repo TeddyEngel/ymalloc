@@ -103,6 +103,7 @@ endfunction()
 ym_add_stress_test(stress_slab_cache)
 ym_add_stress_test(stress_lock)
 ym_add_stress_test(stress_thread_slot)
+ym_add_stress_test(stress_thread_slot_not_ready)
 ym_add_stress_test(stress_slab_remote)
 
 add_executable(ym_bench
