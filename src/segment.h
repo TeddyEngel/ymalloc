@@ -50,6 +50,8 @@ typedef struct ym_segment_s
 	size_t large_region_size;             /* bytes reserved */
 	size_t large_requested_size;          /* bytes the caller asked for */
 	size_t large_user_offset;             /* bytes from region start to the user pointer */
+	uint64_t dirty_mask;                  /* bit i set = slab i is free but its pages are still resident; owner thread only */
+	uint64_t retire_time;                 /* ym_os_now_nanoseconds of the newest return_span; owner thread only */
 	ym_slab_t slabs[YM_SLABS_PER_SEGMENT];/* slabs[0] is unused padding so the index math stays simple */
 } ym_segment_t;
 
@@ -77,7 +79,8 @@ _Static_assert(sizeof(ym_slab_t) <= 128, "slab metadata must stay below 128 byte
 
 /* Reserves a 4 MiB aligned segment from the OS and initialises the header:
  * heap set, next NULL, free_slab_mask has bits 1 to 63 set (bit 0 clear,
- * slab 0 is the header), free_slab_count = 63. Memory from the OS is
+ * slab 0 is the header), free_slab_count = 63, dirty_mask = 0 (fresh OS
+ * memory counts as decommitted, 14.2). Memory from the OS is
  * zeroed, so slab metadata starts zeroed. Returns NULL on failure. */
 ym_segment_t* ym_segment_create(struct ym_heap_s* heap);
 
@@ -85,16 +88,22 @@ ym_segment_t* ym_segment_create(struct ym_heap_s* heap);
 void ym_segment_destroy(ym_segment_t* segment);
 
 /* Takes the lowest run of count consecutive free slabs (count 1 to 63),
- * clears their bits, decrements free_slab_count, zeroes the metadata of every
+ * clears their bits and dirty bits, recommits the span when any of its slabs
+ * was decommitted, decrements free_slab_count, zeroes the metadata of every
  * slab in the run, writes span_slabs into the head and head_offset into the
  * followers, and returns the head. NULL when no such run exists. */
 ym_slab_t* ym_segment_take_span(ym_segment_t* segment, unsigned count);
 
 /* Gives a span back: asserts the head is a head (head_offset 0, index not 0,
  * span_slabs at least 1) and that the run's bits are clear, sets the bits
- * again, increments free_slab_count by span_slabs, clears the followers'
- * head_offset. */
+ * again and marks them dirty, records retire_time, increments
+ * free_slab_count by span_slabs, clears the followers' head_offset. */
 void ym_segment_return_span(ym_slab_t* head);
+
+/* Decommits every maximal run of dirty slabs (one ym_os_decommit per run),
+ * clears those dirty bits, and returns the number of slabs purged. Owner
+ * thread only. */
+size_t ym_segment_purge(ym_segment_t* segment);
 
 /* 1 when a run of count consecutive free slabs exists, 0 otherwise. No side
  * effects. */

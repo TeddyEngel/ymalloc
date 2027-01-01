@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "platform/os.h"
+
 void test_SegmentCreate_Always_IsSegmentAligned(void)
 {
 	// Arrange
@@ -289,6 +291,81 @@ void test_SegmentCanTakeSpan_RunAvailable_ReturnsOne(void)
 	ym_segment_destroy(segment);
 }
 
+void test_SegmentReturnSpan_SetsDirtyBitsAndRetireTime(void)
+{
+	// Arrange
+	ym_segment_t* segment = ym_segment_create(NULL);
+	TEST_ASSERT_NOT_NULL(segment);
+	ym_slab_t* head = ym_segment_take_span(segment, 2);
+	TEST_ASSERT_NOT_NULL(head);
+	uint64_t time_before_return = ym_os_now_nanoseconds();
+
+	// Act
+	ym_segment_return_span(head);
+
+	// Assert: slabs 1 and 2 are dirty and the retirement is timestamped
+	TEST_ASSERT_EQUAL_UINT64((uint64_t)0x6, segment->dirty_mask);
+	TEST_ASSERT_TRUE_MESSAGE(segment->retire_time >= time_before_return,
+		"retire_time is at least the time before the return");
+
+	ym_segment_destroy(segment);
+}
+
+void test_SegmentTakeSpan_ClearsDirtyBits(void)
+{
+	// Arrange
+	ym_segment_t* segment = ym_segment_create(NULL);
+	TEST_ASSERT_NOT_NULL(segment);
+	ym_slab_t* head = ym_segment_take_span(segment, 2);
+	TEST_ASSERT_NOT_NULL(head);
+	ym_segment_return_span(head);
+	TEST_ASSERT_EQUAL_UINT64((uint64_t)0x6, segment->dirty_mask);
+
+	// Act
+	ym_slab_t* reused = ym_segment_take_span(segment, 2);
+
+	// Assert: the handed-out span is clean again
+	TEST_ASSERT_EQUAL_PTR(head, reused);
+	TEST_ASSERT_EQUAL_UINT64(0, segment->dirty_mask);
+
+	ym_segment_destroy(segment);
+}
+
+void test_SegmentPurge_TwoRuns_DecommitsBothAndClearsMask(void)
+{
+	// Arrange: dirty runs [1, 2] and [4]; slab 3 stays in use
+	ym_segment_t* segment = ym_segment_create(NULL);
+	TEST_ASSERT_NOT_NULL(segment);
+	ym_slab_t* pair_head = ym_segment_take_span(segment, 2);
+	TEST_ASSERT_NOT_NULL(pair_head);
+	ym_slab_t* middle = ym_segment_take_span(segment, 1);
+	TEST_ASSERT_NOT_NULL(middle);
+	ym_slab_t* single = ym_segment_take_span(segment, 1);
+	TEST_ASSERT_NOT_NULL(single);
+	ym_segment_return_span(pair_head);
+	ym_segment_return_span(single);
+	TEST_ASSERT_EQUAL_UINT64(0x16, segment->dirty_mask);
+
+	// Act
+	size_t purged = ym_segment_purge(segment);
+
+	// Assert: both runs went, three slabs in total
+	TEST_ASSERT_EQUAL_UINT(3, purged);
+	TEST_ASSERT_EQUAL_UINT64(0, segment->dirty_mask);
+
+	/* The purged memory is writable again after a re-take. */
+	ym_slab_t* retaken = ym_segment_take_span(segment, 2);
+	TEST_ASSERT_EQUAL_PTR(pair_head, retaken);
+	char* first_slab = ym_segment_slab_start(segment, 1);
+	char* second_slab = ym_segment_slab_start(segment, 2);
+	first_slab[0] = 'a';
+	second_slab[YM_SLAB_SIZE - 1] = 'z';
+	TEST_ASSERT_EQUAL_CHAR('a', first_slab[0]);
+	TEST_ASSERT_EQUAL_CHAR('z', second_slab[YM_SLAB_SIZE - 1]);
+
+	ym_segment_destroy(segment);
+}
+
 void run_segment_tests(void)
 {
 	RUN_TEST(test_SegmentCreate_Always_IsSegmentAligned);
@@ -306,4 +383,7 @@ void run_segment_tests(void)
 	RUN_TEST(test_SegmentTakeSpan_NoRunLongEnough_ReturnsNull);
 	RUN_TEST(test_SegmentReturnSpan_ThenTakeSpan_ReusesRunAndClearsFollowerOffsets);
 	RUN_TEST(test_SegmentCanTakeSpan_RunAvailable_ReturnsOne);
+	RUN_TEST(test_SegmentReturnSpan_SetsDirtyBitsAndRetireTime);
+	RUN_TEST(test_SegmentTakeSpan_ClearsDirtyBits);
+	RUN_TEST(test_SegmentPurge_TwoRuns_DecommitsBothAndClearsMask);
 }

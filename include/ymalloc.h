@@ -60,6 +60,13 @@ void* ym_valloc(size_t size);
 /* Flushes the calling thread's remote free cache. */
 void ym_thread_flush(void);
 
+/* Forces memory return on the calling thread's heap (docs/DESIGN.md 14.2):
+ * flushes its remote free cache, then purges the retired spans, decommitting
+ * the dirty slabs and releasing the fully free segments beyond the segment
+ * cache. A no-op when the calling thread has no heap. The large region cache
+ * purge (14.3) is added in a later session. */
+void ym_collect(void);
+
 /* Fixed-size caches (docs/DESIGN.md section 9). A cache serves objects of
  * one fixed size from its own heap slabs; at most YM_CACHE_LIMIT (256)
  * caches exist at once.

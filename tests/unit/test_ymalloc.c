@@ -11,6 +11,7 @@
 #include "heap.h"
 #include "large.h"
 #include "platform/os.h"
+#include "platform/thread.h"
 #include "segment.h"
 #include "size_class.h"
 
@@ -1476,6 +1477,51 @@ void test_Valloc_Size_IsPageAligned(void)
 	ym_free(pointer);
 }
 
+void test_Collect_AfterFreeingManyBlocks_ReleasesSegmentsBeyondCache(void)
+{
+	/* The test thread's own heap still carries segments from earlier tests
+	 * in this process, so the collect runs on a fresh heap bound to this
+	 * thread; the old heap goes back afterwards. */
+	ym_heap_library_initialize();
+	ym_heap_t* previous_heap = ym_heap_thread();
+	ym_heap_t* heap = ym_heap_create();
+	TEST_ASSERT_NOT_NULL(heap);
+	ym_thread_slot_set(heap);
+
+	/* Arrange: 4096 blocks of 8192 bytes */
+	enum { block_count = 4096 };
+	void** pointers = malloc((size_t)block_count * sizeof(void*));
+	TEST_ASSERT_NOT_NULL(pointers);
+	for (int index = 0; index < block_count; index++)
+	{
+		pointers[index] = ym_malloc(8192);
+		TEST_ASSERT_NOT_NULL(pointers[index]);
+	}
+
+	/* Act: free everything, then collect */
+	for (int index = 0; index < block_count; index++)
+		ym_free(pointers[index]);
+	ym_collect();
+
+	/* Assert: the segment list is bounded by the cache plus the segment of
+	 * the one active slab that survives the frees */
+	unsigned segment_count = 0;
+	for (ym_segment_t* segment = heap->segments; segment != NULL; segment = segment->next)
+		segment_count++;
+	TEST_ASSERT_TRUE_MESSAGE(segment_count <= YM_SEGMENT_CACHE + 1,
+		"ym_collect releases segments beyond the cache");
+
+	/* malloc and free still work after the collect */
+	void* pointer = ym_malloc(8192);
+	TEST_ASSERT_NOT_NULL(pointer);
+	memset(pointer, 0x5A, 8192);
+	ym_free(pointer);
+
+	free(pointers);
+	ym_thread_slot_set(previous_heap == &ym_empty_heap ? NULL : previous_heap);
+	ym_heap_destroy_for_tests(heap);
+}
+
 void run_ymalloc_tests(void)
 {
 	RUN_TEST(test_Malloc_EverySmallSize_ReturnsWritableAlignedMemory);
@@ -1522,4 +1568,5 @@ void run_ymalloc_tests(void)
 	RUN_TEST(test_AlignedAlloc_NotPowerOfTwo_ReturnsNullWithEinval);
 	RUN_TEST(test_Memalign_SmallAlignment_IsRaisedAndAligned);
 	RUN_TEST(test_Valloc_Size_IsPageAligned);
+	RUN_TEST(test_Collect_AfterFreeingManyBlocks_ReleasesSegmentsBeyondCache);
 }

@@ -310,6 +310,48 @@ void ym_heap_retire_slab(ym_heap_t* heap, ym_slab_t* slab)
 	ym_atomic_store_relaxed(&slab->remote_free, 0); /* relaxed: used == 0, no pusher exists */
 	ym_segment_return_slab(slab);
 }
+
+/* Purges retired spans (docs/DESIGN.md 14.2): decommits the dirty slabs of
+ * the segments whose retirement is old enough (or of every segment when
+ * force), then unlinks and destroys the fully free segments beyond the first
+ * YM_SEGMENT_CACHE of them in list order. Owner thread only. */
+void ym_heap_purge(ym_heap_t* heap, uint64_t now, int force)
+{
+	assert(heap != NULL);
+	assert(heap != &ym_empty_heap);
+
+	for (ym_segment_t* segment = heap->segments; segment != NULL; segment = segment->next)
+	{
+		if (force || (segment->dirty_mask != 0 && now - segment->retire_time >= YM_PURGE_DELAY))
+			ym_segment_purge(segment);
+	}
+
+	unsigned cached = 0;
+	ym_segment_t* previous = NULL;
+	ym_segment_t* segment = heap->segments;
+	while (segment != NULL)
+	{
+		ym_segment_t* next_segment = segment->next;
+		int fully_free = segment->free_slab_count == YM_SLABS_PER_SEGMENT - 1;
+		if (!fully_free || cached < YM_SEGMENT_CACHE)
+		{
+			if (fully_free)
+				cached++;
+			previous = segment;
+		}
+		else
+		{
+			if (previous != NULL)
+				previous->next = next_segment;
+			else
+				heap->segments = next_segment;
+			if (heap->last_segment_with_free_slab == segment)
+				heap->last_segment_with_free_slab = NULL;
+			ym_segment_destroy(segment);
+		}
+		segment = next_segment;
+	}
+}
 /* Library start-up (section 7): fills the descriptors and creates the TLS
  * key before any malloc runs. */
 __attribute__((constructor(101)))
@@ -414,6 +456,10 @@ static void heap_thread_exit(void* value)
 		heap_exit_walk_list(heap, &heap->queues[class_index].full);
 	}
 
+	/* Every retired span is dirty by now; hand the memory back before the
+	 * heap goes to the pool (14.2). */
+	ym_heap_purge(heap, ym_os_now_nanoseconds(), 1);
+
 	/* pthread_setspecific may allocate on some platforms; the heap must
 	 * never be both in the pool and in this thread's slot. */
 	ym_thread_slot_set(NULL);
@@ -459,6 +505,9 @@ YM_COLD YM_NOINLINE void* ym_heap_allocate_slow(ym_heap_t* heap, unsigned class_
 	assert(heap != &ym_empty_heap);
 	assert(class_index < YM_CLASS_LIMIT);
 
+	if (++heap->purge_tick % YM_PURGE_INTERVAL == 0)
+		ym_heap_purge(heap, ym_os_now_nanoseconds(), 0);
+
 	ym_heap_flush_remote(heap);
 	ym_heap_drain_notified(heap);
 
@@ -503,6 +552,11 @@ YM_COLD YM_NOINLINE void ym_heap_free_local_slow(ym_heap_t* heap, ym_slab_t* sla
 {
 	assert(heap != NULL);
 	assert(slab != NULL);
+
+	/* Runs before the slab below is retired: the slab is still out of its
+	 * segment's free mask, so the purge can never destroy its segment. */
+	if (++heap->purge_tick % YM_PURGE_INTERVAL == 0)
+		ym_heap_purge(heap, ym_os_now_nanoseconds(), 0);
 
 	if (slab->in_full)
 	{
