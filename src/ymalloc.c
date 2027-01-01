@@ -165,6 +165,7 @@ void ym_collect(void)
 		return;
 	ym_heap_flush_remote(heap);
 	ym_heap_purge(heap, ym_os_now_nanoseconds(), 1);
+	ym_large_cache_purge();
 }
 /* A block that grows past the small classes is probably a growing buffer, so
  * it moves to a large region with virtual headroom and later growth is in

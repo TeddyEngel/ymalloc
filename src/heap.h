@@ -37,7 +37,6 @@
  * has been dirty for YM_PURGE_DELAY nanoseconds, the heap keeps at most
  * YM_SEGMENT_CACHE fully free segments, and the slow paths run a purge every
  * YM_PURGE_INTERVAL calls. */
-#define YM_PURGE_DELAY 10000000ull
 #define YM_SEGMENT_CACHE 2
 #define YM_PURGE_INTERVAL 64
 

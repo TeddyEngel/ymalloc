@@ -304,6 +304,60 @@ void test_LargeAllocateAligned_Alignment_UsableSizeExcludesOffset(void)
 	ym_large_cache_flush();
 }
 
+void test_LargeCachePurge_CachedRegion_IsDecommittedAndReusable(void)
+{
+	ym_large_cache_flush();
+
+	// Arrange
+	const size_t four_mebibytes = 4 * 1024 * 1024;
+	void* pointer = ym_large_allocate(four_mebibytes);
+	TEST_ASSERT_NOT_NULL(pointer);
+	memset(pointer, 0xCD, four_mebibytes);
+	ym_large_free(ym_segment_of(pointer));
+
+	// Act: force-purge the cache, then reuse the decommitted region
+	ym_large_cache_purge();
+	void* reused_pointer = ym_large_allocate(four_mebibytes);
+	TEST_ASSERT_NOT_NULL(reused_pointer);
+
+	// Assert
+	TEST_ASSERT_EQUAL_PTR(pointer, reused_pointer);
+	memset(reused_pointer, 0xEF, four_mebibytes);
+	unsigned char* bytes = reused_pointer;
+	int mismatch = 0;
+	for (size_t i = 0; i < four_mebibytes; i += 4096)
+		if (bytes[i] != 0xEF)
+			mismatch = 1;
+	TEST_ASSERT_NOT_EQUAL(1, mismatch);
+
+	ym_large_free(ym_segment_of(reused_pointer));
+	ym_large_cache_flush();
+}
+
+void test_LargeFree_EntryOlderThanPurgeDelay_IsDecommittedOnNextLockedCall(void)
+{
+	ym_large_cache_flush();
+
+	// Arrange
+	void* first_pointer = ym_large_allocate(1024 * 1024);
+	void* second_pointer = ym_large_allocate(1024 * 1024);
+	TEST_ASSERT_NOT_NULL(first_pointer);
+	TEST_ASSERT_NOT_NULL(second_pointer);
+	ym_large_free(ym_segment_of(first_pointer));
+
+	uint64_t start = ym_os_now_nanoseconds();
+	while (ym_os_now_nanoseconds() - start < YM_PURGE_DELAY)
+		;
+
+	// Act: the second free takes the cache lock and purges the older entry
+	ym_large_free(ym_segment_of(second_pointer));
+
+	// Assert
+	TEST_ASSERT_EQUAL_INT(1, ym_large_cache_debug_decommitted(0));
+
+	ym_large_cache_flush();
+}
+
 void run_large_tests(void)
 {
 	RUN_TEST(test_LargeAllocate_Size_ReturnsPagePastSegmentAlignedRegion);
@@ -318,4 +372,6 @@ void run_large_tests(void)
 	RUN_TEST(test_LargeCache_TwoHundredFiftySixMebibyteRegion_IsReused);
 	RUN_TEST(test_LargeCache_EntryOlderThanDecay_ReleasedOnNextFree);
 	RUN_TEST(test_LargeAllocateAligned_Alignment_UsableSizeExcludesOffset);
+	RUN_TEST(test_LargeCachePurge_CachedRegion_IsDecommittedAndReusable);
+	RUN_TEST(test_LargeFree_EntryOlderThanPurgeDelay_IsDecommittedOnNextLockedCall);
 }
