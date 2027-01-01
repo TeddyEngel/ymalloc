@@ -39,6 +39,10 @@
  * YM_PURGE_INTERVAL calls. */
 #define YM_SEGMENT_CACHE 2
 #define YM_PURGE_INTERVAL 64
+/* Smallest time between two segment walks of the periodic purge. Each walk
+ * touches every segment header, one TLB miss each, so walking on every
+ * YM_PURGE_INTERVAL tick cost 6 % on free of 32 KiB blocks (14.2). */
+#define YM_PURGE_CHECK_INTERVAL (YM_PURGE_DELAY / 10)
 
 /* Per-class geometry (docs/DESIGN.md section 4.3). Entries 0 to
  * YM_SIZE_CLASS_COUNT - 1 are the size classes, filled from the size-class
@@ -87,6 +91,7 @@ typedef struct ym_heap_s
 	ym_segment_t* segments;                    /* segments this heap carves slabs from */
 	ym_segment_t* last_segment_with_free_slab; /* owner thread only: segment to try first in heap_new_slab */
 	uint32_t purge_tick;                       /* owner thread only: slow-path call counter for the purge trigger */
+	uint64_t purge_checked_at;                 /* owner thread only: coarse time of the last periodic segment walk */
 	_Atomic(ym_slab_t*) notified_slabs;        /* MPSC stack of full slabs that received a remote free */
 	struct ym_heap_s* pool_next;               /* heap pool link, under the pool lock */
 	uint64_t thread_identifier;                /* for debugging and asserts */

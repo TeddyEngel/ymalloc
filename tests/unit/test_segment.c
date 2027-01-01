@@ -291,22 +291,20 @@ void test_SegmentCanTakeSpan_RunAvailable_ReturnsOne(void)
 	ym_segment_destroy(segment);
 }
 
-void test_SegmentReturnSpan_SetsDirtyBitsAndRetireTime(void)
+void test_SegmentReturnSpan_MarksRetirePending(void)
 {
 	// Arrange
 	ym_segment_t* segment = ym_segment_create(NULL);
 	TEST_ASSERT_NOT_NULL(segment);
 	ym_slab_t* head = ym_segment_take_span(segment, 2);
 	TEST_ASSERT_NOT_NULL(head);
-	uint64_t time_before_return = ym_os_now_nanoseconds();
 
 	// Act
 	ym_segment_return_span(head);
 
-	// Assert: slabs 1 and 2 are dirty and the retirement is timestamped
+	// Assert: slabs 1 and 2 are dirty and the retire is pending, unstamped
 	TEST_ASSERT_EQUAL_UINT64((uint64_t)0x6, segment->dirty_mask);
-	TEST_ASSERT_TRUE_MESSAGE(segment->retire_time >= time_before_return,
-		"retire_time is at least the time before the return");
+	TEST_ASSERT_EQUAL_UINT64(0, segment->retire_time);
 
 	ym_segment_destroy(segment);
 }
@@ -383,7 +381,7 @@ void run_segment_tests(void)
 	RUN_TEST(test_SegmentTakeSpan_NoRunLongEnough_ReturnsNull);
 	RUN_TEST(test_SegmentReturnSpan_ThenTakeSpan_ReusesRunAndClearsFollowerOffsets);
 	RUN_TEST(test_SegmentCanTakeSpan_RunAvailable_ReturnsOne);
-	RUN_TEST(test_SegmentReturnSpan_SetsDirtyBitsAndRetireTime);
+	RUN_TEST(test_SegmentReturnSpan_MarksRetirePending);
 	RUN_TEST(test_SegmentTakeSpan_ClearsDirtyBits);
 	RUN_TEST(test_SegmentPurge_TwoRuns_DecommitsBothAndClearsMask);
 }

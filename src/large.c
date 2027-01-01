@@ -23,7 +23,7 @@ typedef struct large_cache_entry_s
 {
 	ym_segment_t* region;   /* region base, guarded by large_cache_lock */
 	size_t region_size;     /* reserved bytes, guarded by large_cache_lock */
-	uint64_t freed_at;      /* ym_os_now_nanoseconds() at free, guarded by large_cache_lock */
+	uint64_t freed_at;      /* ym_os_now_coarse_nanoseconds() at free, guarded by large_cache_lock */
 	int decommitted;        /* pages past the first were decommitted, guarded by large_cache_lock */
 } large_cache_entry_t;
 
@@ -118,7 +118,7 @@ static void* large_allocate_region(size_t size, size_t region_size, int* from_ca
 	size_t page_size = ym_os_page_size();
 
 	ym_lock_acquire(&large_cache_lock);
-	large_cache_purge_locked(ym_os_now_nanoseconds(), 0);
+	large_cache_purge_locked(ym_os_now_coarse_nanoseconds(), 0);
 	int cache_index = large_cache_find_fit(region_size);
 	if (cache_index >= 0)
 	{
@@ -320,7 +320,7 @@ void ym_large_free(ym_segment_t* region)
 	ym_lock_acquire(&large_cache_lock);
 	/* Read under the lock: entries are appended in lock order, so freed_at
 	 * never exceeds now and the age subtraction cannot wrap. */
-	uint64_t now = ym_os_now_nanoseconds();
+	uint64_t now = ym_os_now_coarse_nanoseconds();
 
 	/* Drop entries whose age reached the decay time. The array is ordered
 	 * oldest first, so the sweep stops at the first fresh entry. The test is
@@ -425,7 +425,7 @@ void ym_large_cache_set_decay_nanoseconds(uint64_t decay)
 void ym_large_cache_purge(void)
 {
 	ym_lock_acquire(&large_cache_lock);
-	large_cache_purge_locked(ym_os_now_nanoseconds(), 1);
+	large_cache_purge_locked(ym_os_now_coarse_nanoseconds(), 1);
 	ym_lock_release(&large_cache_lock);
 }
 

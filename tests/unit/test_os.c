@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 void test_PageSize_Always_IsPowerOfTwoAndAtLeast4096(void)
@@ -234,10 +235,25 @@ void test_OsNowNanoseconds_TwoCalls_IsMonotonic(void)
 	TEST_ASSERT_TRUE(second_call >= first_call);
 }
 
+void test_OsNowCoarseNanoseconds_AfterTenMilliseconds_AdvancesAtLeastFiveMilliseconds(void)
+{
+	// Arrange
+	uint64_t first_call = ym_os_now_coarse_nanoseconds();
+	struct timespec pause = { 0, 10000000 };
+
+	// Act
+	nanosleep(&pause, NULL);
+	uint64_t second_call = ym_os_now_coarse_nanoseconds();
+
+	// Assert: coarse, but monotonic and in nanoseconds
+	TEST_ASSERT_TRUE(second_call >= first_call + 5000000);
+}
+
 void run_os_tests(void)
 {
 	RUN_TEST(test_PageSize_Always_IsPowerOfTwoAndAtLeast4096);
 	RUN_TEST(test_OsNowNanoseconds_TwoCalls_IsMonotonic);
+	RUN_TEST(test_OsNowCoarseNanoseconds_AfterTenMilliseconds_AdvancesAtLeastFiveMilliseconds);
 	RUN_TEST(test_ReserveAligned_SegmentAlignment_ReturnsAlignedPointer);
 	RUN_TEST(test_ReserveAligned_Memory_IsZeroedAndWritable);
 	RUN_TEST(test_ReserveAligned_ManyReservations_AllAligned);

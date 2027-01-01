@@ -142,3 +142,15 @@ uint64_t ym_os_now_nanoseconds(void)
 
 	return (uint64_t)timestamp.tv_sec * 1000000000ULL + (uint64_t)timestamp.tv_nsec;
 }
+uint64_t ym_os_now_coarse_nanoseconds(void)
+{
+#if defined(__APPLE__)
+	return clock_gettime_nsec_np(CLOCK_UPTIME_RAW_APPROX);
+#else
+	struct timespec timestamp;
+	if (clock_gettime(CLOCK_MONOTONIC_COARSE, &timestamp) != 0)
+		return 0;
+
+	return (uint64_t)timestamp.tv_sec * 1000000000ULL + (uint64_t)timestamp.tv_nsec;
+#endif
+}

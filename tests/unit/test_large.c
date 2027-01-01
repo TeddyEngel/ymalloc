@@ -345,8 +345,8 @@ void test_LargeFree_EntryOlderThanPurgeDelay_IsDecommittedOnNextLockedCall(void)
 	TEST_ASSERT_NOT_NULL(second_pointer);
 	ym_large_free(ym_segment_of(first_pointer));
 
-	uint64_t start = ym_os_now_nanoseconds();
-	while (ym_os_now_nanoseconds() - start < YM_PURGE_DELAY)
+	uint64_t start = ym_os_now_coarse_nanoseconds();
+	while (ym_os_now_coarse_nanoseconds() - start < YM_PURGE_DELAY)
 		;
 
 	// Act: the second free takes the cache lock and purges the older entry

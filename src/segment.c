@@ -89,8 +89,8 @@ ym_slab_t* ym_segment_take_span(ym_segment_t* segment, unsigned count)
 
 /* Gives a span back: asserts the head is a head (head_offset 0, index not 0,
  * span_slabs at least 1) and that the run's bits are clear, sets the bits
- * again and marks them dirty, records retire_time, increments
- * free_slab_count by span_slabs, clears the followers' head_offset. */
+ * again and marks them dirty, marks the retirement pending (retire_time = 0),
+ * increments free_slab_count by span_slabs, clears the followers' head_offset. */
 void ym_segment_return_span(ym_slab_t* head)
 {
 	ym_segment_t* segment = ym_segment_of_slab(head);
@@ -108,7 +108,7 @@ void ym_segment_return_span(ym_slab_t* head)
 	span_bits = (((uint64_t)1 << span_slabs) - 1) << head_index;
 	segment->free_slab_mask |= span_bits;
 	segment->dirty_mask |= span_bits;
-	segment->retire_time = ym_os_now_nanoseconds();
+	segment->retire_time = 0; /* 0 = retired since the last purge check */
 	segment->free_slab_count += span_slabs;
 
 	for (unsigned offset = 1; offset < span_slabs; offset++)

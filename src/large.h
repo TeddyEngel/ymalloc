@@ -12,7 +12,9 @@
  * first are decommitted once a region has been cached for YM_PURGE_DELAY
  * (docs/DESIGN.md 14.3). */
 #define YM_LARGE_CACHE_BYTES_MAXIMUM (1024 * 1024 * 1024)
-#define YM_LARGE_CACHE_DECAY_DEFAULT ((uint64_t)1000000000)
+/* Twice the purge delay: a cached region is decommitted after
+ * YM_PURGE_DELAY and unmapped after this long. */
+#define YM_LARGE_CACHE_DECAY_DEFAULT (2 * (uint64_t)YM_PURGE_DELAY)
 
 /* Large objects (docs/DESIGN.md 12.2): sizes above YM_MEDIUM_SIZE_MAXIMUM
  * get their own OS region. The first page holds the ym_segment_t header,

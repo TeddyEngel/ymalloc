@@ -29,4 +29,9 @@ void ym_os_recommit(void* address, size_t size);
  * the clock is unavailable. Any thread may call it. */
 uint64_t ym_os_now_nanoseconds(void);
 
+/* Cheap monotonic clock in nanoseconds with millisecond-level precision,
+ * for purge and decay ages: CLOCK_UPTIME_RAW_APPROX on macOS (3 ns against
+ * 16 ns for CLOCK_MONOTONIC), CLOCK_MONOTONIC_COARSE on Linux. Any thread. */
+uint64_t ym_os_now_coarse_nanoseconds(void);
+
 #endif

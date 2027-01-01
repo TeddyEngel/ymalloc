@@ -51,7 +51,7 @@ typedef struct ym_segment_s
 	size_t large_requested_size;          /* bytes the caller asked for */
 	size_t large_user_offset;             /* bytes from region start to the user pointer */
 	uint64_t dirty_mask;                  /* bit i set = slab i is free but its pages are still resident; owner thread only */
-	uint64_t retire_time;                 /* ym_os_now_nanoseconds of the newest return_span; owner thread only */
+	uint64_t retire_time;                 /* when ym_heap_purge last stamped this retire; 0 = retired since the last purge check; owner thread only */
 	ym_slab_t slabs[YM_SLABS_PER_SEGMENT];/* slabs[0] is unused padding so the index math stays simple */
 } ym_segment_t;
 
@@ -96,7 +96,8 @@ ym_slab_t* ym_segment_take_span(ym_segment_t* segment, unsigned count);
 
 /* Gives a span back: asserts the head is a head (head_offset 0, index not 0,
  * span_slabs at least 1) and that the run's bits are clear, sets the bits
- * again and marks them dirty, records retire_time, increments
+ * again and marks them dirty, marks the retirement pending (retire_time = 0),
+ * increments
  * free_slab_count by span_slabs, clears the followers' head_offset. */
 void ym_segment_return_span(ym_slab_t* head);
 

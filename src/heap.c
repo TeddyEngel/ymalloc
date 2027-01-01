@@ -322,6 +322,11 @@ void ym_heap_purge(ym_heap_t* heap, uint64_t now, int force)
 
 	for (ym_segment_t* segment = heap->segments; segment != NULL; segment = segment->next)
 	{
+		/* Stamping at the periodic check instead of at every retire saves
+		 * a clock read per retire (measured 7 % on free of 32 KiB blocks);
+		 * purges can only come later than the delay, never earlier. */
+		if (segment->dirty_mask != 0 && segment->retire_time == 0)
+			segment->retire_time = now;
 		if (force || (segment->dirty_mask != 0 && now - segment->retire_time >= YM_PURGE_DELAY))
 			ym_segment_purge(segment);
 	}
@@ -332,7 +337,14 @@ void ym_heap_purge(ym_heap_t* heap, uint64_t now, int force)
 	while (segment != NULL)
 	{
 		ym_segment_t* next_segment = segment->next;
-		int fully_free = segment->free_slab_count == YM_SLABS_PER_SEGMENT - 1;
+		/* Same lazy stamping as above, before the release test. */
+		if (segment->dirty_mask != 0 && segment->retire_time == 0)
+			segment->retire_time = now;
+		/* A segment counts as releasable only once its newest retirement is
+		 * past the purge delay, so a free-everything, allocate-again cycle
+		 * reuses its segments instead of mapping new ones. */
+		int fully_free = segment->free_slab_count == YM_SLABS_PER_SEGMENT - 1 &&
+			(force || now - segment->retire_time >= YM_PURGE_DELAY);
 		if (!fully_free || cached < YM_SEGMENT_CACHE)
 		{
 			if (fully_free)
@@ -456,9 +468,11 @@ static void heap_thread_exit(void* value)
 		heap_exit_walk_list(heap, &heap->queues[class_index].full);
 	}
 
-	/* Every retired span is dirty by now; hand the memory back before the
-	 * heap goes to the pool (14.2). */
-	ym_heap_purge(heap, ym_os_now_nanoseconds(), 1);
+	/* Not forced: programs that create threads per task adopt pooled heaps
+	 * right away, and a forced purge here made every new thread refault its
+	 * memory (cache_scratch with 8 threads 10 % slower). Spans past the
+	 * delay still go back; ym_collect() forces the rest (14.2). */
+	ym_heap_purge(heap, ym_os_now_coarse_nanoseconds(), 0);
 
 	/* pthread_setspecific may allocate on some platforms; the heap must
 	 * never be both in the pool and in this thread's slot. */
@@ -496,6 +510,22 @@ void ym_heap_drain_notified(ym_heap_t* heap)
 	}
 }
 
+/* Periodic purge trigger (14.2): every YM_PURGE_INTERVAL ticks reads the
+ * coarse clock and walks the segments at most once per
+ * YM_PURGE_CHECK_INTERVAL. Owner thread only. */
+static void heap_purge_tick(ym_heap_t* heap)
+{
+	if (++heap->purge_tick % YM_PURGE_INTERVAL != 0)
+		return;
+
+	uint64_t now = ym_os_now_coarse_nanoseconds();
+	if (now - heap->purge_checked_at < YM_PURGE_CHECK_INTERVAL)
+		return;
+
+	heap->purge_checked_at = now;
+	ym_heap_purge(heap, now, 0);
+}
+
 /* Malloc slow path for strategy A (section 5.3): collect and refill the
  * active list, watch slabs that stay full, else take a new slab. Owner
  * thread only. */
@@ -505,8 +535,7 @@ YM_COLD YM_NOINLINE void* ym_heap_allocate_slow(ym_heap_t* heap, unsigned class_
 	assert(heap != &ym_empty_heap);
 	assert(class_index < YM_CLASS_LIMIT);
 
-	if (++heap->purge_tick % YM_PURGE_INTERVAL == 0)
-		ym_heap_purge(heap, ym_os_now_nanoseconds(), 0);
+	heap_purge_tick(heap);
 
 	ym_heap_flush_remote(heap);
 	ym_heap_drain_notified(heap);
@@ -553,11 +582,6 @@ YM_COLD YM_NOINLINE void ym_heap_free_local_slow(ym_heap_t* heap, ym_slab_t* sla
 	assert(heap != NULL);
 	assert(slab != NULL);
 
-	/* Runs before the slab below is retired: the slab is still out of its
-	 * segment's free mask, so the purge can never destroy its segment. */
-	if (++heap->purge_tick % YM_PURGE_INTERVAL == 0)
-		ym_heap_purge(heap, ym_os_now_nanoseconds(), 0);
-
 	if (slab->in_full)
 	{
 		ym_heap_queue_remove(heap, &heap->queues[slab->class_index].full, slab, slab->class_index);
@@ -576,6 +600,11 @@ YM_COLD YM_NOINLINE void ym_heap_free_local_slow(ym_heap_t* heap, ym_slab_t* sla
 		return;
 
 	ym_heap_retire_slab(heap, slab);
+	/* Purge checks count retirements, not frees: a free that only empties
+	 * the last slab of its class must stay cheap. The slab above is back in
+	 * its segment's free mask, so a purge may release its segment; nothing
+	 * below touches the slab again. */
+	heap_purge_tick(heap);
 }
 
 /* Aborts with a clear message for the strategies session 2 adds (section 8). */

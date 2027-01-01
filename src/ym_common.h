@@ -25,7 +25,7 @@
 
 /* Memory return (docs/DESIGN.md 14.2, 14.3): retired spans and large cache
  * regions are decommitted once they have been idle for this long. */
-#define YM_PURGE_DELAY 10000000ull
+#define YM_PURGE_DELAY 1000000000ull
 
 _Static_assert(YM_SLABS_PER_SEGMENT == 64, "YM_SEGMENT_SIZE must be 64 times YM_SLAB_SIZE");
 
