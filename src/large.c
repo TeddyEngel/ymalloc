@@ -23,7 +23,8 @@ typedef struct large_cache_entry_s
 {
 	ym_segment_t* region;   /* region base, guarded by large_cache_lock */
 	size_t region_size;     /* reserved bytes, guarded by large_cache_lock */
-	uint64_t freed_at;      /* ym_os_now_nanoseconds() at free, guarded by large_cache_lock */
+	uint64_t freed_at;      /* ym_os_now_coarse_nanoseconds() at free, guarded by large_cache_lock */
+	int decommitted;        /* pages past the first were decommitted, guarded by large_cache_lock */
 } large_cache_entry_t;
 
 /* Regions waiting to be released to the OS after large_cache_lock is dropped.
@@ -76,6 +77,27 @@ static void large_cache_remove_oldest(void)
 	large_cache_entry_count--;
 }
 
+/* Decommits everything past the first page of every cached entry that has
+ * not been decommitted yet and has been cached for at least YM_PURGE_DELAY
+ * (docs/DESIGN.md 14.3); with force nonzero, age is ignored. One ym_os_decommit
+ * per region under the lock is acceptable. Caller holds large_cache_lock. */
+static void large_cache_purge_locked(uint64_t now, int force)
+{
+	size_t page_size = ym_os_page_size();
+
+	for (unsigned i = 0; i < large_cache_entry_count; i++)
+	{
+		large_cache_entry_t* entry = &large_cache_entries[i];
+		if (entry->decommitted != 0)
+			continue;
+		if (!force && now - entry->freed_at < YM_PURGE_DELAY)
+			continue;
+		ym_os_decommit((char*)entry->region + page_size,
+				entry->region_size - page_size);
+		entry->decommitted = 1;
+	}
+}
+
 /* Records a region for release after the lock is dropped. */
 static void large_release_list_add(large_release_list_t* list, ym_segment_t* region, size_t region_size)
 {
@@ -96,10 +118,14 @@ static void* large_allocate_region(size_t size, size_t region_size, int* from_ca
 	size_t page_size = ym_os_page_size();
 
 	ym_lock_acquire(&large_cache_lock);
+	large_cache_purge_locked(ym_os_now_coarse_nanoseconds(), 0);
 	int cache_index = large_cache_find_fit(region_size);
 	if (cache_index >= 0)
 	{
 		ym_segment_t* region = large_cache_entries[cache_index].region;
+		if (large_cache_entries[cache_index].decommitted != 0)
+			ym_os_recommit((char*)region + page_size,
+					large_cache_entries[cache_index].region_size - page_size);
 		large_cache_bytes -= large_cache_entries[cache_index].region_size;
 		for (int i = cache_index; i + 1 < (int)large_cache_entry_count; i++)
 			large_cache_entries[i] = large_cache_entries[i + 1];
@@ -294,7 +320,7 @@ void ym_large_free(ym_segment_t* region)
 	ym_lock_acquire(&large_cache_lock);
 	/* Read under the lock: entries are appended in lock order, so freed_at
 	 * never exceeds now and the age subtraction cannot wrap. */
-	uint64_t now = ym_os_now_nanoseconds();
+	uint64_t now = ym_os_now_coarse_nanoseconds();
 
 	/* Drop entries whose age reached the decay time. The array is ordered
 	 * oldest first, so the sweep stops at the first fresh entry. The test is
@@ -312,6 +338,8 @@ void ym_large_free(ym_segment_t* region)
 	for (size_t i = fresh_from; i < large_cache_entry_count; i++)
 		large_cache_entries[i - fresh_from] = large_cache_entries[i];
 	large_cache_entry_count -= (unsigned)fresh_from;
+
+	large_cache_purge_locked(now, 0);
 
 	if (region->large_region_size > YM_LARGE_CACHE_BYTES_MAXIMUM)
 	{
@@ -331,6 +359,7 @@ void ym_large_free(ym_segment_t* region)
 		large_cache_entries[large_cache_entry_count].region = region;
 		large_cache_entries[large_cache_entry_count].region_size = region->large_region_size;
 		large_cache_entries[large_cache_entry_count].freed_at = now;
+		large_cache_entries[large_cache_entry_count].decommitted = 0;
 		large_cache_entry_count++;
 		large_cache_bytes += region->large_region_size;
 		while (large_cache_bytes > YM_LARGE_CACHE_BYTES_MAXIMUM)
@@ -391,4 +420,21 @@ void ym_large_cache_set_decay_nanoseconds(uint64_t decay)
 	ym_lock_acquire(&large_cache_lock);
 	large_cache_decay_nanoseconds = decay;
 	ym_lock_release(&large_cache_lock);
+}
+
+void ym_large_cache_purge(void)
+{
+	ym_lock_acquire(&large_cache_lock);
+	large_cache_purge_locked(ym_os_now_coarse_nanoseconds(), 1);
+	ym_lock_release(&large_cache_lock);
+}
+
+int ym_large_cache_debug_decommitted(unsigned index)
+{
+	ym_lock_acquire(&large_cache_lock);
+	int decommitted = (index < large_cache_entry_count)
+			? large_cache_entries[index].decommitted
+			: -1;
+	ym_lock_release(&large_cache_lock);
+	return decommitted;
 }

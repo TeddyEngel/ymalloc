@@ -8,10 +8,13 @@
 
 /* Limits of the process-wide cache of freed large regions (DESIGN 12.2). */
 #define YM_LARGE_CACHE_ENTRIES 16
-/* Cached regions stay resident until the decay releases them; returning their
- * pages early with madvise is session 4. */
+/* Cached regions stay resident until the decay releases them; pages past the
+ * first are decommitted once a region has been cached for YM_PURGE_DELAY
+ * (docs/DESIGN.md 14.3). */
 #define YM_LARGE_CACHE_BYTES_MAXIMUM (1024 * 1024 * 1024)
-#define YM_LARGE_CACHE_DECAY_DEFAULT ((uint64_t)1000000000)
+/* Twice the purge delay: a cached region is decommitted after
+ * YM_PURGE_DELAY and unmapped after this long. */
+#define YM_LARGE_CACHE_DECAY_DEFAULT (2 * (uint64_t)YM_PURGE_DELAY)
 
 /* Large objects (docs/DESIGN.md 12.2): sizes above YM_MEDIUM_SIZE_MAXIMUM
  * get their own OS region. The first page holds the ym_segment_t header,
@@ -65,11 +68,19 @@ void ym_large_free(ym_segment_t* region);
 /* Bytes the caller may use in a large region: large_region_size - page_size. */
 size_t ym_large_usable_size(const ym_segment_t* region);
 
+/* Forces the large cache purge (docs/DESIGN.md 14.3): takes large_cache_lock
+ * and decommits everything past the first page of every entry, regardless of
+ * age. Called by ym_collect. */
+void ym_large_cache_purge(void);
+
 /* Test hooks for the large cache. For unit and stress tests only; not part
  * of the allocator's internal API. */
 unsigned ym_large_cache_count(void);
 size_t ym_large_cache_bytes(void);
 void ym_large_cache_flush(void);
 void ym_large_cache_set_decay_nanoseconds(uint64_t decay);
+/* Returns the decommitted flag of cache entry index, or -1 when index is
+ * out of range. */
+int ym_large_cache_debug_decommitted(unsigned index);
 
 #endif

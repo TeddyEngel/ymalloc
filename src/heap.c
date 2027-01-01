@@ -310,6 +310,60 @@ void ym_heap_retire_slab(ym_heap_t* heap, ym_slab_t* slab)
 	ym_atomic_store_relaxed(&slab->remote_free, 0); /* relaxed: used == 0, no pusher exists */
 	ym_segment_return_slab(slab);
 }
+
+/* Purges retired spans (docs/DESIGN.md 14.2): decommits the dirty slabs of
+ * the segments whose retirement is old enough (or of every segment when
+ * force), then unlinks and destroys the fully free segments beyond the first
+ * YM_SEGMENT_CACHE of them in list order. Owner thread only. */
+void ym_heap_purge(ym_heap_t* heap, uint64_t now, int force)
+{
+	assert(heap != NULL);
+	assert(heap != &ym_empty_heap);
+
+	for (ym_segment_t* segment = heap->segments; segment != NULL; segment = segment->next)
+	{
+		/* Stamping at the periodic check instead of at every retire saves
+		 * a clock read per retire (measured 7 % on free of 32 KiB blocks);
+		 * purges can only come later than the delay, never earlier. */
+		if (segment->dirty_mask != 0 && segment->retire_time == 0)
+			segment->retire_time = now;
+		if (force || (segment->dirty_mask != 0 && now - segment->retire_time >= YM_PURGE_DELAY))
+			ym_segment_purge(segment);
+	}
+
+	unsigned cached = 0;
+	ym_segment_t* previous = NULL;
+	ym_segment_t* segment = heap->segments;
+	while (segment != NULL)
+	{
+		ym_segment_t* next_segment = segment->next;
+		/* Same lazy stamping as above, before the release test. */
+		if (segment->dirty_mask != 0 && segment->retire_time == 0)
+			segment->retire_time = now;
+		/* A segment counts as releasable only once its newest retirement is
+		 * past the purge delay, so a free-everything, allocate-again cycle
+		 * reuses its segments instead of mapping new ones. */
+		int fully_free = segment->free_slab_count == YM_SLABS_PER_SEGMENT - 1 &&
+			(force || now - segment->retire_time >= YM_PURGE_DELAY);
+		if (!fully_free || cached < YM_SEGMENT_CACHE)
+		{
+			if (fully_free)
+				cached++;
+			previous = segment;
+		}
+		else
+		{
+			if (previous != NULL)
+				previous->next = next_segment;
+			else
+				heap->segments = next_segment;
+			if (heap->last_segment_with_free_slab == segment)
+				heap->last_segment_with_free_slab = NULL;
+			ym_segment_destroy(segment);
+		}
+		segment = next_segment;
+	}
+}
 /* Library start-up (section 7): fills the descriptors and creates the TLS
  * key before any malloc runs. */
 __attribute__((constructor(101)))
@@ -414,6 +468,12 @@ static void heap_thread_exit(void* value)
 		heap_exit_walk_list(heap, &heap->queues[class_index].full);
 	}
 
+	/* Not forced: programs that create threads per task adopt pooled heaps
+	 * right away, and a forced purge here made every new thread refault its
+	 * memory (cache_scratch with 8 threads 10 % slower). Spans past the
+	 * delay still go back; ym_collect() forces the rest (14.2). */
+	ym_heap_purge(heap, ym_os_now_coarse_nanoseconds(), 0);
+
 	/* pthread_setspecific may allocate on some platforms; the heap must
 	 * never be both in the pool and in this thread's slot. */
 	ym_thread_slot_set(NULL);
@@ -450,6 +510,22 @@ void ym_heap_drain_notified(ym_heap_t* heap)
 	}
 }
 
+/* Periodic purge trigger (14.2): every YM_PURGE_INTERVAL ticks reads the
+ * coarse clock and walks the segments at most once per
+ * YM_PURGE_CHECK_INTERVAL. Owner thread only. */
+static void heap_purge_tick(ym_heap_t* heap)
+{
+	if (++heap->purge_tick % YM_PURGE_INTERVAL != 0)
+		return;
+
+	uint64_t now = ym_os_now_coarse_nanoseconds();
+	if (now - heap->purge_checked_at < YM_PURGE_CHECK_INTERVAL)
+		return;
+
+	heap->purge_checked_at = now;
+	ym_heap_purge(heap, now, 0);
+}
+
 /* Malloc slow path for strategy A (section 5.3): collect and refill the
  * active list, watch slabs that stay full, else take a new slab. Owner
  * thread only. */
@@ -458,6 +534,8 @@ YM_COLD YM_NOINLINE void* ym_heap_allocate_slow(ym_heap_t* heap, unsigned class_
 	assert(heap != NULL);
 	assert(heap != &ym_empty_heap);
 	assert(class_index < YM_CLASS_LIMIT);
+
+	heap_purge_tick(heap);
 
 	ym_heap_flush_remote(heap);
 	ym_heap_drain_notified(heap);
@@ -522,6 +600,11 @@ YM_COLD YM_NOINLINE void ym_heap_free_local_slow(ym_heap_t* heap, ym_slab_t* sla
 		return;
 
 	ym_heap_retire_slab(heap, slab);
+	/* Purge checks count retirements, not frees: a free that only empties
+	 * the last slab of its class must stay cheap. The slab above is back in
+	 * its segment's free mask, so a purge may release its segment; nothing
+	 * below touches the slab again. */
+	heap_purge_tick(heap);
 }
 
 /* Aborts with a clear message for the strategies session 2 adds (section 8). */

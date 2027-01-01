@@ -6,6 +6,8 @@
 
 #include "platform/os.h"
 
+#include <assert.h>
+#include <errno.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <sys/mman.h>
@@ -76,6 +78,62 @@ void ym_os_release(void* address, size_t size)
 	munmap(address, size);
 }
 
+#ifndef __APPLE__
+/* Calls madvise, retrying once on EAGAIN. Every other failure is ignored:
+ * purging is advisory, so a failed madvise only means we keep more pages
+ * resident than we wanted; the mapping stays valid either way. */
+static void ym_os_madvise_advisory(void* address, size_t size, int advice)
+{
+	if (madvise(address, size, advice) != 0 && errno == EAGAIN)
+		(void)madvise(address, size, advice);
+}
+#endif
+
+void ym_os_decommit(void* address, size_t size)
+{
+	size_t page_size = ym_os_page_size();
+	(void)page_size; /* only the asserts below use it, and they compile out */
+
+	assert(address != NULL);
+	assert(size != 0);
+	assert(((uintptr_t)address % page_size) == 0);
+	assert((size % page_size) == 0);
+
+#ifdef __APPLE__
+	/* Measured on macOS 27 with 64 MiB of touched memory (DESIGN 14.1):
+	 * MADV_FREE_REUSABLE drops the physical footprint but not the resident
+	 * size, and MADV_DONTNEED drops neither, so decommit remaps the range
+	 * with fresh anonymous pages, which drops both. Contents are lost. */
+	void* remapped = mmap(address, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+	(void)remapped; /* the assert below is the only reader and it compiles out */
+	assert(remapped == address);
+#else
+	ym_os_madvise_advisory(address, size, MADV_DONTNEED);
+#endif
+}
+
+void ym_os_recommit(void* address, size_t size)
+{
+	size_t page_size = ym_os_page_size();
+
+	/* Nothing to do on either platform: macOS decommit remaps the range
+	 * with fresh pages, and Linux MADV_DONTNEED pages fault back in as
+	 * zero pages. The parameters only feed the asserts below, which
+	 * compile out in release builds. */
+	(void)page_size;
+	(void)address;
+	(void)size;
+
+	assert(address != NULL);
+	assert(size != 0);
+	assert(((uintptr_t)address % page_size) == 0);
+	assert((size % page_size) == 0);
+
+	/* Nothing to do on either platform: macOS decommit remaps the range
+	 * with fresh pages, and Linux MADV_DONTNEED pages fault back in as
+	 * zero pages. */
+}
+
 uint64_t ym_os_now_nanoseconds(void)
 {
 	struct timespec timestamp;
@@ -83,4 +141,16 @@ uint64_t ym_os_now_nanoseconds(void)
 		return 0;
 
 	return (uint64_t)timestamp.tv_sec * 1000000000ULL + (uint64_t)timestamp.tv_nsec;
+}
+uint64_t ym_os_now_coarse_nanoseconds(void)
+{
+#if defined(__APPLE__)
+	return clock_gettime_nsec_np(CLOCK_UPTIME_RAW_APPROX);
+#else
+	struct timespec timestamp;
+	if (clock_gettime(CLOCK_MONOTONIC_COARSE, &timestamp) != 0)
+		return 0;
+
+	return (uint64_t)timestamp.tv_sec * 1000000000ULL + (uint64_t)timestamp.tv_nsec;
+#endif
 }

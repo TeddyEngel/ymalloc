@@ -152,6 +152,21 @@ void ym_thread_flush(void)
 	if (heap != &ym_empty_heap)
 		ym_heap_flush_remote(heap);
 }
+
+/* Forces memory return on the calling thread's heap (docs/DESIGN.md 14.2):
+ * flushes the remote free cache, then purges the retired spans, decommitting
+ * dirty slabs and releasing the fully free segments beyond the segment
+ * cache. A no-op when the thread has no heap. The large region cache purge
+ * (14.3) is added in a later session. */
+void ym_collect(void)
+{
+	ym_heap_t* heap = ym_heap_thread();
+	if (heap == &ym_empty_heap)
+		return;
+	ym_heap_flush_remote(heap);
+	ym_heap_purge(heap, ym_os_now_coarse_nanoseconds(), 1);
+	ym_large_cache_purge();
+}
 /* A block that grows past the small classes is probably a growing buffer, so
  * it moves to a large region with virtual headroom and later growth is in
  * place; costs at least two pages per such block. */

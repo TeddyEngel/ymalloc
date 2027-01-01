@@ -485,6 +485,126 @@ void test_RetireSlab_WithDestructorDescriptor_CallsDestructorPerCarvedBlock(void
 	ym_heap_destroy_for_tests(heap);
 }
 
+void test_HeapPurge_BeforeDelay_KeepsDirtySlabs(void)
+{
+	// Arrange
+	ym_heap_library_initialize();
+	ym_heap_t* heap = ym_heap_create();
+	TEST_ASSERT_NOT_NULL(heap);
+
+	ym_segment_t* segment = ym_segment_create(heap);
+	TEST_ASSERT_NOT_NULL(segment);
+	segment->next = heap->segments;
+	heap->segments = segment;
+	ym_slab_t* head = ym_segment_take_span(segment, 2);
+	TEST_ASSERT_NOT_NULL(head);
+	ym_segment_return_span(head);
+	/* Simulate a retire already stamped by an earlier purge check. */
+	uint64_t retire_time = YM_PURGE_DELAY * 2;
+	segment->retire_time = retire_time;
+
+	// Act: one nanosecond before the delay expires
+	ym_heap_purge(heap, retire_time + YM_PURGE_DELAY - 1, 0);
+
+	// Assert: the dirty slabs are still resident and the segment stays
+	TEST_ASSERT_EQUAL_UINT64((uint64_t)0x6, segment->dirty_mask);
+	TEST_ASSERT_EQUAL_PTR(segment, heap->segments);
+
+	ym_heap_destroy_for_tests(heap);
+}
+
+void test_HeapPurge_AfterDelay_PurgesDirtySlabs(void)
+{
+	// Arrange
+	ym_heap_library_initialize();
+	ym_heap_t* heap = ym_heap_create();
+	TEST_ASSERT_NOT_NULL(heap);
+
+	ym_segment_t* segment = ym_segment_create(heap);
+	TEST_ASSERT_NOT_NULL(segment);
+	segment->next = heap->segments;
+	heap->segments = segment;
+	ym_slab_t* head = ym_segment_take_span(segment, 2);
+	TEST_ASSERT_NOT_NULL(head);
+	ym_segment_return_span(head);
+	/* Simulate a retire already stamped by an earlier purge check. */
+	uint64_t retire_time = YM_PURGE_DELAY * 2;
+	segment->retire_time = retire_time;
+
+	// Act: the delay has expired
+	ym_heap_purge(heap, retire_time + YM_PURGE_DELAY, 0);
+
+	// Assert: the dirty slabs were decommitted
+	TEST_ASSERT_EQUAL_UINT64(0, segment->dirty_mask);
+	TEST_ASSERT_EQUAL_PTR(segment, heap->segments);
+
+	ym_heap_destroy_for_tests(heap);
+}
+
+void test_HeapPurge_PendingRetire_StampsTimeAndKeepsSlabs(void)
+{
+	// Arrange
+	ym_heap_library_initialize();
+	ym_heap_t* heap = ym_heap_create();
+	TEST_ASSERT_NOT_NULL(heap);
+
+	ym_segment_t* segment = ym_segment_create(heap);
+	TEST_ASSERT_NOT_NULL(segment);
+	segment->next = heap->segments;
+	heap->segments = segment;
+	ym_slab_t* head = ym_segment_take_span(segment, 2);
+	TEST_ASSERT_NOT_NULL(head);
+	ym_segment_return_span(head);
+	TEST_ASSERT_EQUAL_UINT64(0, segment->retire_time);
+
+	const uint64_t check_time = YM_PURGE_DELAY * 2;
+
+	// Act: the first purge check stamps the pending retire
+	ym_heap_purge(heap, check_time, 0);
+
+	// Assert: the stamp is set and the slabs stay resident
+	TEST_ASSERT_EQUAL_UINT64(check_time, segment->retire_time);
+	TEST_ASSERT_EQUAL_UINT64((uint64_t)0x6, segment->dirty_mask);
+
+	// Act: the delay has now expired from the stamp
+	ym_heap_purge(heap, check_time + YM_PURGE_DELAY, 0);
+
+	// Assert: the dirty slabs were decommitted
+	TEST_ASSERT_EQUAL_UINT64(0, segment->dirty_mask);
+
+	ym_heap_destroy_for_tests(heap);
+}
+
+void test_HeapPurge_FourFreeSegments_KeepsTwo(void)
+{
+	// Arrange: four fully free segments in the heap's list
+	ym_heap_library_initialize();
+	ym_heap_t* heap = ym_heap_create();
+	TEST_ASSERT_NOT_NULL(heap);
+
+	for (int index = 0; index < 4; index++)
+	{
+		ym_segment_t* segment = ym_segment_create(heap);
+		TEST_ASSERT_NOT_NULL(segment);
+		ym_slab_t* head = ym_segment_take_span(segment, 2);
+		TEST_ASSERT_NOT_NULL(head);
+		ym_segment_return_span(head);
+		segment->next = heap->segments;
+		heap->segments = segment;
+	}
+
+	// Act
+	ym_heap_purge(heap, 0, 1);
+
+	// Assert: only YM_SEGMENT_CACHE fully free segments remain
+	unsigned segment_count = 0;
+	for (ym_segment_t* segment = heap->segments; segment != NULL; segment = segment->next)
+		segment_count++;
+	TEST_ASSERT_EQUAL_UINT(YM_SEGMENT_CACHE, segment_count);
+
+	ym_heap_destroy_for_tests(heap);
+}
+
 void run_heap_tests(void)
 {
 	RUN_TEST(test_LibraryInitialize_SmallDescriptors_MatchSizeClasses);
@@ -502,4 +622,8 @@ void run_heap_tests(void)
 	RUN_TEST(test_HeapLibraryInitialize_MediumClasses_HaveSpanSlabs);
 	RUN_TEST(test_HeapNewSlab_MediumClass_ReturnsSpanHeadWithReservedObjects);
 	RUN_TEST(test_HeapRetireSlab_MediumSpan_ReturnsEverySlabToSegment);
+	RUN_TEST(test_HeapPurge_BeforeDelay_KeepsDirtySlabs);
+	RUN_TEST(test_HeapPurge_AfterDelay_PurgesDirtySlabs);
+	RUN_TEST(test_HeapPurge_PendingRetire_StampsTimeAndKeepsSlabs);
+	RUN_TEST(test_HeapPurge_FourFreeSegments_KeepsTwo);
 }
