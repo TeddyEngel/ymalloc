@@ -71,8 +71,13 @@ uint32_t ym_slab_carve(ym_slab_t* slab, ym_constructor_t constructor, size_t con
 	/* Raise the per-page count to the minimum so big classes (few blocks per
 	 * page, or objects bigger than a page) do not hit the slow path every one
 	 * or two allocations. */
-	if (blocks_per_page < YM_CARVE_MINIMUM_BLOCKS)
-		blocks_per_page = YM_CARVE_MINIMUM_BLOCKS;
+	size_t minimum_blocks = YM_CARVE_MAXIMUM_BYTES / slab->object_size;
+	if (minimum_blocks > YM_CARVE_MINIMUM_BLOCKS)
+		minimum_blocks = YM_CARVE_MINIMUM_BLOCKS;
+	if (minimum_blocks < 1)
+		minimum_blocks = 1;
+	if (blocks_per_page < minimum_blocks)
+		blocks_per_page = minimum_blocks;
 
 	uint32_t carved = (remaining < (uint32_t)blocks_per_page) ? remaining : (uint32_t)blocks_per_page;
 

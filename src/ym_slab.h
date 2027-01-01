@@ -43,6 +43,13 @@ YM_INLINE void ym_block_set_next(const ym_slab_t* slab, ym_block_t* block, ym_bl
  * one or two allocations. */
 #define YM_CARVE_MINIMUM_BLOCKS 8
 
+/* The minimum never carves more than this many bytes at once. Every carved
+ * block has its first page touched and stays resident until its span
+ * retires, so 8 blocks of the 64 KiB to 256 KiB classes per thread held the
+ * webserver replay at 2.5x libmalloc's footprint; at 128 KiB it is 1.35x,
+ * and 32 KiB allocation keeps its speed (64 KiB cost it 22 %). */
+#define YM_CARVE_MAXIMUM_BYTES 131072
+
 /* Carves fresh blocks from the bump region into slab->free (which must be
  * NULL). Carves min(reserved - capacity, maximum(YM_CARVE_MINIMUM_BLOCKS,
  * page_size / object_size)) blocks, where page_size = ym_os_page_size(), so

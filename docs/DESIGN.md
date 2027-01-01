@@ -553,3 +553,7 @@ macOS: decommit maps a fresh anonymous mapping over the range with `mmap(MAP_FIX
 ### 14.3 Large cache
 
 A region entering the large cache keeps its first page (the header) and decommits the rest once it has been cached for `YM_PURGE_DELAY`; the cache's decay, which unmaps a region, is twice that (2 s); the check runs whenever the cache lock is taken. Reusing a decommitted region recommits it. Fresh regions from the OS are already decommitted in this sense. `ym_calloc`'s zeroing rule does not change: only fresh OS regions skip the memset.
+
+### 14.4 Carve cap
+
+A refill carves at least `YM_CARVE_MINIMUM_BLOCKS` (8) blocks, but never more than `YM_CARVE_MAXIMUM_BYTES` (128 KiB) worth, and always at least one block. Every carved block has its first page touched, and that page stays resident until the span retires; with 8 blocks per refill for the 64 KiB to 256 KiB classes in every thread, the webserver replay used 2.5x libmalloc's physical footprint. The cap brings it to 1.35x without slowing 32 KiB allocation (a 64 KiB cap reached parity on footprint but cost 22 % there).

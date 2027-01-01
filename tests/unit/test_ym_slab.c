@@ -142,6 +142,45 @@ void test_SlabCarve_ObjectLargerThanPage_CarvesMinimumBlocks(void)
 	ym_segment_destroy(segment);
 }
 
+void test_SlabCarve_ThirtyTwoKibObjectsInSpan_CarvesAtMostMaximumBytes(void)
+{
+	// Arrange
+	ym_segment_t* segment = ym_segment_create(dummy_heap);
+	TEST_ASSERT_NOT_NULL(segment);
+	ym_slab_t* slab = ym_segment_take_span(segment, 8);
+	TEST_ASSERT_NOT_NULL(slab);
+	ym_slab_initialize(slab, segment, dummy_heap, 32768, 0, 0, YM_STRATEGY_A);
+	TEST_ASSERT_EQUAL_UINT(16, slab->reserved);
+
+	// Act
+	uint32_t carved = ym_slab_carve(slab, NULL, 0);
+
+	// Assert: YM_CARVE_MAXIMUM_BYTES / 32768 blocks, below the 8-block minimum
+	TEST_ASSERT_EQUAL_UINT(YM_CARVE_MAXIMUM_BYTES / 32768, carved);
+	TEST_ASSERT_TRUE(carved < YM_CARVE_MINIMUM_BLOCKS);
+
+	ym_segment_destroy(segment);
+}
+
+void test_SlabCarve_QuarterMebibyteObjectsInSpan_CarvesOneBlock(void)
+{
+	// Arrange
+	ym_segment_t* segment = ym_segment_create(dummy_heap);
+	TEST_ASSERT_NOT_NULL(segment);
+	ym_slab_t* slab = ym_segment_take_span(segment, 32);
+	TEST_ASSERT_NOT_NULL(slab);
+	ym_slab_initialize(slab, segment, dummy_heap, 262144, 0, 0, YM_STRATEGY_A);
+	TEST_ASSERT_EQUAL_UINT(8, slab->reserved);
+
+	// Act
+	uint32_t carved = ym_slab_carve(slab, NULL, 0);
+
+	// Assert: a block bigger than YM_CARVE_MAXIMUM_BYTES still carves one
+	TEST_ASSERT_EQUAL_UINT(1, carved);
+
+	ym_segment_destroy(segment);
+}
+
 void test_SlabCarve_HalfPageObjects_CarvesMinimumBlocks(void)
 {
 	// Arrange
@@ -887,6 +926,8 @@ void run_ym_slab_tests(void)
 	RUN_TEST(test_SlabCarve_SixtyFourByteObjects_CarvesOnePageWorth);
 	RUN_TEST(test_SlabCarve_ObjectLargerThanPage_CarvesMinimumBlocks);
 	RUN_TEST(test_SlabCarve_HalfPageObjects_CarvesMinimumBlocks);
+	RUN_TEST(test_SlabCarve_ThirtyTwoKibObjectsInSpan_CarvesAtMostMaximumBytes);
+	RUN_TEST(test_SlabCarve_QuarterMebibyteObjectsInSpan_CarvesOneBlock);
 	RUN_TEST(test_SlabCarve_RepeatedUntilFull_CarvesExactlyReserved);
 	RUN_TEST(test_SlabPop_AfterCarve_ReturnsIncreasingAddressesInsideSlab);
 	RUN_TEST(test_SlabPop_Empty_ReturnsNull);
